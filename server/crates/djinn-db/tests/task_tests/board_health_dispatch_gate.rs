@@ -122,7 +122,7 @@ async fn queued_dispatch_lease_is_reported_as_a_capacity_denial() {
     assert_eq!(gate["build_lease"]["state"], "queued");
     assert_eq!(gate["build_lease"]["consumer_id"], format!("{}:3", task.id));
     assert_eq!(gate["build_capacity"]["cap"], 1);
-    assert_eq!(gate["build_capacity"]["enforcing"], true);
+    assert_eq!(gate["build_capacity"]["lease_authority_enforcing"], true);
 }
 
 /// The #2661 tombstone shape: the newest `task_dispatch` attempt is terminal.
@@ -178,6 +178,112 @@ async fn a_full_pool_explains_a_task_with_no_lease_row() {
     assert_eq!(gate["build_capacity"]["at_capacity"], true);
 }
 
+/// Occupy the pool with the consumer kind production still writes.
+///
+/// `task_invocation` is the per-invocation cgroup lease taken from inside the
+/// task-run Pod, which 9oga's non-goals retain. `consumer_id` is the invocation
+/// id and `immutable_identity` is `task:{task_id}:{task_run_id}:{invocation_id}`
+/// — see `djinn-coordinator`'s `build_lease::identity`.
+async fn insert_invocation_lease(db: &Database, task_id: &str, invocation_id: &str, weight: i64) {
+    sqlx::query(
+        "INSERT INTO build_leases \
+         (consumer_kind, consumer_id, immutable_identity, state, weight, \
+          fencing_token, granted_at) \
+         VALUES ('task_invocation', $1, $2, 'active', $3, \
+                 nextval('build_lease_fencing_token_seq'), now())",
+    )
+    .bind(invocation_id)
+    .bind(format!(
+        "task:{task_id}:run-{invocation_id}:{invocation_id}"
+    ))
+    .bind(weight)
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+/// **The Kueue-cutover acceptance criterion (`plcj`).** The gate still returns a
+/// BLOCKING verdict for a genuinely blocked board, derived from a source that
+/// production still writes.
+///
+/// Every other blocking reason in this file is proven with a `task_dispatch`
+/// row, and nothing constructs `LeaseIdentity::TaskDispatch` any more — the
+/// pre-create dispatch reservation was stood down by the cutover, and
+/// `no_dispatch_lease_can_ever_be_acquired_again` fails if a constructor
+/// returns. Those tests therefore still pass while proving only that a legacy
+/// row shape is rendered.
+///
+/// This one fills the pool with `task_invocation` leases, which the
+/// per-invocation cgroup lease writes today, and asserts the verdict flips both
+/// ways against the real ledger: BLOCKED while the pool is full, and back to
+/// `unexplained` once it drains. A gate rewired to a constant `Ok` — or to a
+/// constant `blocked` — fails one half or the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_filled_by_live_invocation_leases_blocks_the_gate() {
+    let db = create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let repo = TaskRepository::new(db.clone(), event_bus_for(&tx));
+    let victim = stranded_task(&db, &repo, "Victim of a full invocation pool").await;
+    let compiler = stranded_task(&db, &repo, "Task-run holding the cgroup lease").await;
+
+    arm_lease_authority(&db, 2).await;
+    insert_invocation_lease(&db, &compiler.id, "inv-full-pool", 2).await;
+
+    let gate = gate_for(&repo, &victim.id).await;
+    assert_eq!(
+        gate["gate_verdict"], "blocked",
+        "a board whose lease pool is full of LIVE invocation leases is blocked: {gate:#}"
+    );
+    assert!(
+        gate["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("build_pool_at_capacity")),
+        "expected build_pool_at_capacity, got {:?}",
+        gate["reasons"]
+    );
+    assert_eq!(gate["build_capacity"]["occupancy"], 2);
+    assert_eq!(gate["build_capacity"]["cap"], 2);
+    assert_eq!(gate["build_capacity"]["at_capacity"], true);
+    assert!(
+        gate["build_lease"].is_null(),
+        "the victim holds no lease row of its own; the pool alone explains it"
+    );
+    // The cutover's own blind spot must be declared, not implied by a healthy
+    // number: Kueue suspends a Job it has not admitted, and that leaves no row
+    // in any relation this section reads.
+    assert!(
+        gate["coverage"]["unevaluated_gates"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("kueue_clusterqueue_admission")),
+        "the ClusterQueue gap must be disclosed: {:#}",
+        gate["coverage"]
+    );
+
+    // Drain the pool through the same relation. The verdict must FALL — this is
+    // what a constant verdict cannot do.
+    sqlx::query(
+        "UPDATE build_leases SET state = 'terminal', fencing_token = NULL, \
+         terminal_reason = 'released', terminal_at = now() \
+         WHERE consumer_kind = 'task_invocation' AND consumer_id = 'inv-full-pool'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let gate = gate_for(&repo, &victim.id).await;
+    assert_eq!(
+        gate["build_capacity"]["occupancy"], 0,
+        "releasing the invocation lease must move the live occupancy: {gate:#}"
+    );
+    assert_eq!(gate["build_capacity"]["at_capacity"], false);
+    assert_eq!(
+        gate["gate_verdict"], "unexplained",
+        "with the pool drained no evaluated gate fires, so the verdict must fall back"
+    );
+}
+
 /// Neutralisation: with the lease ledger empty and the pool not full, nothing
 /// is claimed. The verdict must be `unexplained` — never `stranded` — and it
 /// must ship the list of gates it did not consult, so an empty `reasons` can be
@@ -224,10 +330,213 @@ async fn an_unarmed_authority_is_not_blamed_for_a_full_pool() {
 
     let gate = gate_for(&repo, &victim.id).await;
     assert_eq!(gate["gate_verdict"], "unexplained");
-    assert_eq!(gate["build_capacity"]["enforcing"], false);
+    assert_eq!(gate["build_capacity"]["lease_authority_enforcing"], false);
     assert_eq!(
         gate["build_capacity"]["at_capacity"], true,
         "the numbers are still reported; they are simply not blamed"
+    );
+}
+
+/// **`lease_authority_enforcing` tracks the invocation-lease authority in BOTH
+/// directions, and never degrades to "unobservable".**
+///
+/// The Kueue cutover retired the v0↔v1 handoff that this field used to read.
+/// The failure mode being guarded is not "it stopped compiling" — it is a field
+/// that quietly latches to one value, or reports nothing at all, while the
+/// public MCP `board_health` payload keeps claiming to describe build capacity.
+///
+/// So the state is flipped through the REAL repository (the same path
+/// `djinn-server epoch` writes) and read back through the real gate, in every
+/// direction: disarmed → armed → shadow → armed → absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_authority_enforcing_follows_the_authority_in_both_directions() {
+    use djinn_db::{InvocationLeaseAuthorityRepository, InvocationLeaseMode};
+
+    let db = create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let repo = TaskRepository::new(db.clone(), event_bus_for(&tx));
+    let task = stranded_task(&db, &repo, "Authority-flip task").await;
+    let authority = InvocationLeaseAuthorityRepository::new(db.clone());
+
+    let enforcing = async |repo: &TaskRepository, id: &str| {
+        gate_for(repo, id).await["build_capacity"]["lease_authority_enforcing"].clone()
+    };
+
+    // Seeded baseline: disarmed.
+    let row = authority.read().await.unwrap().unwrap();
+    assert_eq!(row.mode, InvocationLeaseMode::Off);
+    assert_eq!(enforcing(&repo, &task.id).await, serde_json::json!(false));
+
+    // Armed.
+    let row = authority
+        .set_mode_and_cap(row.epoch, InvocationLeaseMode::Enforce, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(enforcing(&repo, &task.id).await, serde_json::json!(true));
+
+    // Shadow observes but does not enforce — the field must FALL again.
+    let row = authority
+        .set_mode_and_cap(row.epoch, InvocationLeaseMode::Shadow, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(enforcing(&repo, &task.id).await, serde_json::json!(false));
+
+    // And RISE again, so this is not a one-way latch.
+    let row = authority
+        .set_mode_and_cap(row.epoch, InvocationLeaseMode::Enforce, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(enforcing(&repo, &task.id).await, serde_json::json!(true));
+
+    // An absent authority row is a real `false`, not an unobservable read: the
+    // whole payload must keep reporting capacity for a deployment that has
+    // never armed the authority.
+    authority.delete_for_test().await.unwrap();
+    let gate = gate_for(&repo, &task.id).await;
+    assert_eq!(gate["build_capacity"]["lease_authority_enforcing"], false);
+    assert_eq!(
+        gate["build_capacity"]["authority"], "build_leases",
+        "an absent authority row must not make the capacity block unobservable"
+    );
+    let _ = row;
+}
+
+/// **The #2661 follow-up, end to end.** The dispatcher records why it refused;
+/// `board_health` reads it back.
+///
+/// Written through the real repository so the migration, the CHECK constraints
+/// and the read query are all exercised together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persisted_denial_cause_becomes_the_reason_for_a_stranded_task() {
+    let db = create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let repo = TaskRepository::new(db.clone(), event_bus_for(&tx));
+    let task = stranded_task(&db, &repo, "Denied by the controller").await;
+
+    // Everything else is healthy: an armed, empty lease pool. This is the
+    // 2026-07-29 shape.
+    arm_lease_authority(&db, 3).await;
+
+    djinn_db::BuildAdmissionDenialRepository::new(db.clone())
+        .record(&djinn_db::BuildAdmissionDenialRecord {
+            consumer_kind: "task_dispatch".to_owned(),
+            consumer_id: task.id.clone(),
+            cause: "controller_not_admitting".to_owned(),
+            readiness: Some("create_unknown_health".to_owned()),
+            detail: None,
+            // A readiness denial measures nothing.
+            occupancy: None,
+            cap: 3,
+            server_epoch: "epoch-under-test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let gate = gate_for(&repo, &task.id).await;
+    assert_eq!(gate["gate_verdict"], "blocked", "{gate:#}");
+    assert!(
+        gate["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(
+                "build_admission_denied_controller_not_admitting"
+            )),
+        "the dispatcher's own reason must reach the projection: {:?}",
+        gate["reasons"]
+    );
+    let denial = &gate["build_admission_denial"];
+    assert_eq!(denial["cause"], "controller_not_admitting");
+    // The field that existed only in container logs on the node.
+    assert_eq!(denial["readiness"], "create_unknown_health");
+    assert_eq!(denial["server_epoch"], "epoch-under-test");
+    assert_eq!(denial["denial_count"], 1);
+    assert_eq!(denial["fresh"], true);
+    assert!(
+        denial["occupancy"].is_null(),
+        "a readiness denial measured no occupancy; `null`, never 0"
+    );
+
+    // A repeat denial keeps the streak start and counts the tick.
+    djinn_db::BuildAdmissionDenialRepository::new(db.clone())
+        .record(&djinn_db::BuildAdmissionDenialRecord {
+            consumer_kind: "task_dispatch".to_owned(),
+            consumer_id: task.id.clone(),
+            cause: "controller_not_admitting".to_owned(),
+            readiness: Some("create_unknown_health".to_owned()),
+            detail: None,
+            occupancy: None,
+            cap: 3,
+            server_epoch: "epoch-under-test".to_owned(),
+        })
+        .await
+        .unwrap();
+    let gate = gate_for(&repo, &task.id).await;
+    assert_eq!(
+        gate["build_admission_denial"]["denial_count"], 2,
+        "repeat denials count the streak rather than resetting it"
+    );
+    assert_eq!(
+        gate["build_admission_denial"]["first_denied_at"], denial["first_denied_at"],
+        "the streak start must survive a repeat"
+    );
+}
+
+/// **Neutralisation guard: this table must not become the #2661 tombstone.**
+///
+/// #2661 was a spent row replayed forever. A denial record that outlived its
+/// condition would be the same bug in a new table, so the permitted path
+/// deletes it — and after that this section must claim nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_a_denial_stops_it_being_reported_as_a_reason() {
+    let db = create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let repo = TaskRepository::new(db.clone(), event_bus_for(&tx));
+    let task = stranded_task(&db, &repo, "Denied then admitted").await;
+    arm_lease_authority(&db, 3).await;
+
+    let denials = djinn_db::BuildAdmissionDenialRepository::new(db.clone());
+    denials
+        .record(&djinn_db::BuildAdmissionDenialRecord {
+            consumer_kind: "task_dispatch".to_owned(),
+            consumer_id: task.id.clone(),
+            cause: "at_capacity".to_owned(),
+            readiness: None,
+            detail: None,
+            occupancy: Some(3),
+            cap: 3,
+            server_epoch: "epoch-under-test".to_owned(),
+        })
+        .await
+        .unwrap();
+    let gate = gate_for(&repo, &task.id).await;
+    assert_eq!(gate["gate_verdict"], "blocked");
+    assert_eq!(gate["build_admission_denial"]["occupancy"], 3);
+
+    // The permitted path.
+    denials.clear("task_dispatch", &task.id).await.unwrap();
+
+    let gate = gate_for(&repo, &task.id).await;
+    assert!(
+        gate["build_admission_denial"].is_null(),
+        "a cleared denial must leave nothing behind: {gate:#}"
+    );
+    assert!(
+        !gate["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("build_admission_denied_"))),
+        "a cleared denial must not survive as a reason: {:?}",
+        gate["reasons"]
+    );
+    // The gate is still EVALUATED — absence is an answer, not a gap.
+    assert!(
+        gate["coverage"]["evaluated_gates"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("build_admission_denial"))
     );
 }
 

@@ -14,11 +14,15 @@ fn rendered_counter_value(metric: &str, kind: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Read one bounded strike-decision series from the process recorder. The
-/// cross-path tests take a render delta around the live coordinator call, not
-/// around the retry classifier, because the coordinator owns metric emission.
-fn rendered_strike_decision_value(decision: &str, source: &str) -> f64 {
-    let rendered = djinn_telemetry::render().unwrap();
+/// Read one bounded strike-decision series out of an already-rendered registry.
+///
+/// The cross-path tests render an [`djinn_telemetry::IsolatedRecorder`] scoped
+/// to the calling thread rather than the process recorder, so the value is
+/// exactly what the live coordinator call under test emitted — no delta, and
+/// nothing a concurrently running sibling test emitted. A series that is
+/// absent means the emission did not happen on this thread, which is a real
+/// failure rather than a zero.
+fn strike_decision_value(rendered: &str, decision: &str, source: &str) -> f64 {
     let prefix = format!(
         "djinn_dispatch_strike_decisions_total{{decision=\"{decision}\",source=\"{source}\"}} "
     );
@@ -33,8 +37,13 @@ fn rendered_strike_decision_value(decision: &str, source: &str) -> f64 {
 /// Guard the cardinality contract at the rendered recorder boundary. Dispatch
 /// identity is durable evidence and structured logging context, never a metric
 /// label: this counter may have exactly its bounded decision/source pair.
-fn assert_strike_decision_labels_are_bounded() {
-    let rendered = djinn_telemetry::render().unwrap();
+///
+/// `rendered` must come from the test's own [`djinn_telemetry::IsolatedRecorder`].
+/// Reading the process-global registry here made the guard assert on every
+/// series the *whole binary* had ever emitted, so a sibling test exercising a
+/// different — but equally bounded — source (`environmental_restart_orphan`,
+/// which this call path never emits) failed this test instead of its own.
+fn assert_strike_decision_labels_are_bounded(rendered: &str) {
     let allowed_decisions = ["counted", "exempted"];
     let allowed_sources = [
         "environmental_owner_expired",
@@ -3347,17 +3356,22 @@ async fn slow_extension_granted_with_evidence_and_claim_extension() {
         })
         .await
         .unwrap();
-    // Keep the session WITHIN its claim window (recent started_at → non-zero
-    // claim TTL → `extension_budget_exhausted == false`), so the classifier
-    // marks it extension-eligible: this is the in-window case that earns the
-    // one coordinator-gated grace extension. The stall itself is driven by the
-    // aged activity tracker below (idle > 30 min), NOT by `started_at`, so the
-    // idle gate still fires. A session past its claim TTL would instead be
-    // egregiously stale and killed on the first tick (see
+    // Keep the session WITHIN its claim window (started_at far short of the
+    // 3-hour HARD_RUNTIME_CAP_SECS → non-zero claim TTL →
+    // `extension_budget_exhausted == false`), so the classifier marks it
+    // extension-eligible: this is the in-window case that earns the one
+    // coordinator-gated grace extension. A session past its claim TTL would
+    // instead be egregiously stale and killed on the first tick (see
     // `slow_extension_budget_exhaustion_falls_through_to_kill` / the stall
     // teardown tests).
+    //
+    // The age must also COVER the aged activity tracker below: the stall sweep
+    // anchors the idle clock to pod-Running (`anchor_idle_to_pod_running`), and
+    // an in-pod `sessions` row two minutes old would prove the pod had only
+    // been running two minutes — making a 35-minute idle reading impossible and
+    // clamping it away. 40 minutes keeps the 35-minute idle honest.
     session_repo
-        .backdate_started_at(&session.id, "2 minutes")
+        .backdate_started_at(&session.id, "40 minutes")
         .await
         .unwrap();
 
@@ -3899,6 +3913,184 @@ async fn nonzero_exit_is_crash_outcome_distinct_from_clean_violation() {
     assert_eq!(outcome_kind.as_deref(), Some("crash"));
 }
 
+/// A reviewer that REJECTS is not a protocol violator.
+///
+/// `TransitionAction::TaskReviewReject` deliberately lands the task at `open`
+/// (djinn-core `task.rs`), and the supervisor fires it the moment a reviewer
+/// returns an explicit reject verdict. The reviewer process then exits 0 and its
+/// session settles `completed`. Classifying that exit purely on "is the task
+/// status settled?" convicts the reviewer of `clean_exit_nonterminal` for doing
+/// exactly what the protocol asks — the task is queued for rework, not stranded.
+///
+/// The discriminator is the task's own transition record: the last status change
+/// moved it OUT of `in_task_review`, a status only a live session holds. A
+/// session that leaves such a trace handed the task on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewer_reject_exit_is_not_a_protocol_violation() {
+    use djinn_core::models::TransitionAction;
+    use djinn_db::{CreateSessionParams, SessionRepository};
+
+    let db = test_helpers::create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let (task, _note) = create_task_with_note(&db, &tx, "reviewer-reject-exit").await;
+
+    let task_repo = TaskRepository::new(db.clone(), crate::events::event_bus_for(&tx));
+    // Walk the task to the reviewer's own active status.
+    task_repo
+        .set_status(&task.id, "in_task_review")
+        .await
+        .unwrap();
+
+    let run_id = "run-reviewer-reject";
+    TaskRunRepository::new(db.clone())
+        .create(CreateTaskRunParams {
+            id: run_id,
+            project_id: &task.project_id,
+            task_id: &task.id,
+            trigger_type: "manual",
+            status: Some("running"),
+            workspace_path: None,
+            mirror_ref: None,
+            dispatch_group_id: None,
+        })
+        .await
+        .unwrap();
+
+    let session_repo = SessionRepository::new(db.clone(), crate::events::event_bus_for(&tx));
+    let session = session_repo
+        .create(CreateSessionParams {
+            project_id: &task.project_id,
+            task_id: Some(&task.id),
+            model: "openai/gpt-5.5",
+            agent_type: "reviewer",
+            metadata_json: None,
+            task_run_id: Some(run_id),
+            pricing: None,
+            cost_basis: None,
+        })
+        .await
+        .unwrap();
+
+    // The reviewer rejects: the supervisor drives the real state-machine
+    // transition, which lands the task at `open` and records the transition.
+    let rejected = task_repo
+        .transition(
+            &task.id,
+            TransitionAction::TaskReviewReject,
+            "supervisor",
+            "system",
+            Some("acceptance criterion 2 is not covered by a test"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.status, "open",
+        "task_review_reject must land the task at open (rework queue)"
+    );
+
+    let actor = coordinator_actor_for_tests(&db, &tx);
+    let result = actor
+        .classify_session_exit_liveness(
+            &session.id,
+            &task.id,
+            Some(run_id),
+            "completed",
+            "reviewer",
+        )
+        .await
+        .expect("classification must succeed");
+
+    assert_ne!(
+        result.verdict,
+        crate::dispatch::liveness::Verdict::ProtocolViolation,
+        "a reviewer that rejected and handed the task back to the rework queue \
+         must not be classified as a protocol violation"
+    );
+    assert_ne!(
+        result.reason,
+        Some(crate::dispatch::liveness::LivenessReason::CleanExitNonterminal),
+        "reviewer rejection must not be labelled clean_exit_nonterminal"
+    );
+
+    // And nothing may be persisted under the protocol-violation verdict.
+    let liveness_repo = djinn_db::LivenessRepository::new(db.clone());
+    let (verdict, _outcome_kind) = liveness_repo
+        .get_session_liveness_fields(&session.id)
+        .await
+        .unwrap();
+    assert_ne!(
+        verdict.as_deref(),
+        Some("protocol_violation"),
+        "persisted verdict must not be protocol_violation for a rejecting reviewer"
+    );
+}
+
+/// A worker that exits cleanly while its task is still `in_progress` IS a
+/// protocol violation: the task is left claimed by a session that no longer
+/// exists, invisible to dispatch until the recovery scan releases it. This is
+/// the case the detector exists for, and the reviewer-reject exoneration above
+/// must not weaken it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_clean_exit_at_in_progress_is_still_a_protocol_violation() {
+    use djinn_db::{CreateSessionParams, SessionRepository};
+
+    let db = test_helpers::create_test_db();
+    let (tx, _rx) = broadcast::channel(256);
+    let (task, _note) = create_task_with_note(&db, &tx, "worker-stranded-exit").await;
+
+    let task_repo = TaskRepository::new(db.clone(), crate::events::event_bus_for(&tx));
+    // Dispatch claim: `open -> in_progress`. The last recorded status change
+    // moves the task INTO an active status, not out of one.
+    task_repo.set_status(&task.id, "in_progress").await.unwrap();
+
+    let run_id = "run-worker-stranded";
+    TaskRunRepository::new(db.clone())
+        .create(CreateTaskRunParams {
+            id: run_id,
+            project_id: &task.project_id,
+            task_id: &task.id,
+            trigger_type: "manual",
+            status: Some("running"),
+            workspace_path: None,
+            mirror_ref: None,
+            dispatch_group_id: None,
+        })
+        .await
+        .unwrap();
+
+    let session_repo = SessionRepository::new(db.clone(), crate::events::event_bus_for(&tx));
+    let session = session_repo
+        .create(CreateSessionParams {
+            project_id: &task.project_id,
+            task_id: Some(&task.id),
+            model: "openai/gpt-5.5",
+            agent_type: "worker",
+            metadata_json: None,
+            task_run_id: Some(run_id),
+            pricing: None,
+            cost_basis: None,
+        })
+        .await
+        .unwrap();
+
+    let actor = coordinator_actor_for_tests(&db, &tx);
+    let result = actor
+        .classify_session_exit_liveness(&session.id, &task.id, Some(run_id), "completed", "worker")
+        .await
+        .expect("classification must succeed");
+
+    assert_eq!(
+        result.verdict,
+        crate::dispatch::liveness::Verdict::ProtocolViolation,
+        "a worker that exits 0 leaving its task in_progress is still a violation"
+    );
+    assert_eq!(
+        result.reason,
+        Some(crate::dispatch::liveness::LivenessReason::CleanExitNonterminal),
+    );
+}
+
 /// AC 4: Already-terminal race — calling `classify_session_exit_liveness` for
 /// a task that is already closed produces `KillNoop` outcome (not protocol
 /// violation). Terminal state is preserved; only metadata is attached.
@@ -4267,6 +4459,9 @@ fn hard_cap_takes_precedence_over_slow_extension_eligible() {
         extension_budget_exhausted: false,
         hard_runtime_deadline_exceeded: true,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
 
     let result = classify(&evidence);
@@ -4309,6 +4504,9 @@ fn absent_pod_with_active_activity_is_not_dead() {
         extension_budget_exhausted: false,
         hard_runtime_deadline_exceeded: false,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
 
     let result = classify(&evidence);
@@ -4340,6 +4538,9 @@ fn running_pod_active_signal_is_live_regardless_of_claim_ttl() {
         extension_budget_exhausted: false,
         hard_runtime_deadline_exceeded: false,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
 
     let result = classify(&evidence);
@@ -4371,6 +4572,9 @@ fn pending_pod_capacity_crunch_spared_by_classifier() {
         extension_budget_exhausted: false,
         hard_runtime_deadline_exceeded: false,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
 
     let result = classify(&evidence);
@@ -4404,6 +4608,9 @@ fn pending_pod_past_hard_cap_still_not_dead() {
         extension_budget_exhausted: true,
         hard_runtime_deadline_exceeded: true,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
 
     // Even with hard_runtime_deadline_exceeded, the classifier applies the
@@ -4418,6 +4625,9 @@ fn pending_pod_past_hard_cap_still_not_dead() {
         extension_budget_exhausted: true,
         hard_runtime_deadline_exceeded: false,
         exit_code: None,
+
+        handed_off_from_session_held_status: false,
+        transient_provider_fault: false,
     };
     let result = classify(&evidence_no_hard_cap);
     assert_ne!(
@@ -5007,6 +5217,15 @@ async fn stall_timeout_terminalizes_attempt_as_timed_out() {
         .unwrap();
 
     let attempt_id = seed_pending_attempt(&db, &task.id, "worker").await;
+
+    // Age the session row to match the idle time simulated below. The stall
+    // sweep anchors the idle clock to pod-Running via the in-pod `sessions`
+    // row, so a row created "now" would prove the pod had only just started and
+    // the 2000s of simulated idle would be clamped away as scheduling latency.
+    session_repo
+        .backdate_started_at(&session.id, "40 minutes")
+        .await
+        .unwrap();
 
     // Deterministic clock so we can push monotonic idle time past the 300s
     // first-call cap without sleeping.
@@ -5728,11 +5947,14 @@ async fn slow_verdict_with_concurrent_terminal_transition_does_not_grant_extensi
         })
         .await
         .unwrap();
-    // Keep the session within its claim window so the Slow verdict (if reached)
-    // would normally be extension-eligible. The stall is driven by aged activity
-    // tracker, not started_at.
+    // Keep the session within its claim window (well short of the 3-hour
+    // HARD_RUNTIME_CAP_SECS) so the Slow verdict (if reached) would normally be
+    // extension-eligible, while still being OLDER than the 35-minute idle the
+    // aged activity tracker reports below — the stall sweep clamps idle to the
+    // session's own age (`anchor_idle_to_pod_running`), so a two-minute-old
+    // session could not be 35 minutes idle.
     session_repo
-        .backdate_started_at(&session.id, "2 minutes")
+        .backdate_started_at(&session.id, "40 minutes")
         .await
         .unwrap();
 
@@ -7902,9 +8124,11 @@ async fn spawn_failed_dispatch_orphan_reaches_no_pr_terminal_cap_live() {
         .unwrap();
     let attempts = TaskAttemptRepository::new(db.clone());
     let mut actor = coordinator_actor_for_tests(&db, &tx);
-    // Capture the first persisted spawn-failure evaluation. Later loop rounds
-    // prove the cap; this delta proves the live coordinator emits exactly once.
-    let counted_before = rendered_strike_decision_value("counted", "spawn_failed");
+    // Scope a private recorder to this test's thread. Later loop rounds prove
+    // the cap; the absolute count in this registry proves the live coordinator
+    // emits exactly once, without a delta a concurrent sibling can land inside.
+    let recorder = djinn_telemetry::IsolatedRecorder::new();
+    let _metrics = recorder.scope();
 
     for strike in 1..=MAX_DISPATCH_FAILURES {
         let attempt_id = seed_pending_attempt(&db, &task.id, "lead").await;
@@ -7933,12 +8157,13 @@ async fn spawn_failed_dispatch_orphan_reaches_no_pr_terminal_cap_live() {
 
         actor.dispatch_ready_tasks(Some(&task.project_id)).await;
         if strike == 1 {
+            let rendered = recorder.render();
             assert_eq!(
-                rendered_strike_decision_value("counted", "spawn_failed") - counted_before,
+                strike_decision_value(&rendered, "counted", "spawn_failed"),
                 1.0,
                 "one live spawn_failed reappearance must emit one counted decision"
             );
-            assert_strike_decision_labels_are_bounded();
+            assert_strike_decision_labels_are_bounded(&rendered);
         }
         if strike < MAX_DISPATCH_FAILURES {
             assert_eq!(actor.dispatch_failure_streak.get(&task.id), Some(&strike));
@@ -8064,16 +8289,21 @@ async fn expired_owner_group_reap_redispatches_after_reaping_each_eligible_group
         },
     );
     // The decision is emitted by dispatch_ready_tasks, after it reads the
-    // reaper's durable evidence; rendering around this call keeps the test on
-    // the real persisted owner-expiry path.
-    let exempted_before = rendered_strike_decision_value("exempted", "environmental_owner_expired");
-    actor.dispatch_ready_tasks(Some(&task.project_id)).await;
+    // reaper's durable evidence; scoping a private recorder around this call
+    // keeps the test on the real persisted owner-expiry path while making the
+    // rendered registry contain only what this call emitted.
+    let recorder = djinn_telemetry::IsolatedRecorder::new();
+    let rendered = {
+        let _metrics = recorder.scope();
+        actor.dispatch_ready_tasks(Some(&task.project_id)).await;
+        recorder.render()
+    };
     assert_eq!(
-        rendered_strike_decision_value("exempted", "environmental_owner_expired") - exempted_before,
+        strike_decision_value(&rendered, "exempted", "environmental_owner_expired"),
         1.0,
         "one live reaped environmental interruption must emit one exempted decision"
     );
-    assert_strike_decision_labels_are_bounded();
+    assert_strike_decision_labels_are_bounded(&rendered);
     assert_eq!(
         actor.dispatched, 1,
         "evidenced interruption must redispatch"

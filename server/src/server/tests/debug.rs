@@ -133,6 +133,25 @@ async fn test_debug_dispatch_state_admin_returns_200() {
     assert!(json.get("snapshot_at").and_then(Value::as_str).is_some());
     assert!(json.get("paused").and_then(Value::as_object).is_some());
     assert!(json.get("totals").and_then(Value::as_object).is_some());
+    // The pre-create build-admission controller was deleted with the Kueue
+    // cutover (o53p), and with it the `build_admission` block this endpoint
+    // used to carry. Assert its ABSENCE rather than dropping the check: a block
+    // that reappeared would be reporting on an authority that no longer decides
+    // anything, which is worse than no block at all.
+    assert!(
+        !json
+            .as_object()
+            .expect("the payload is an object")
+            .contains_key("build_admission"),
+        "the deleted pre-create admission authority must not be reported: {json:#}"
+    );
+    assert!(
+        !json["totals"]
+            .as_object()
+            .expect("totals is an object")
+            .contains_key("build_admission_denying_all"),
+        "`totals` must not carry a verdict about a deleted authority: {json:#}"
+    );
 }
 
 #[test]

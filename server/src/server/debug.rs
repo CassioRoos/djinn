@@ -1,3 +1,29 @@
+//! `/debug/dispatch-state`: the admin answer to "why is nothing dispatching".
+//!
+//! # The 2026-07-29 gap
+//!
+//! For five hours the build-admission controller denied every dispatch on the
+//! board with `cause: "controller_not_admitting"`, and this endpoint did not
+//! mention build admission at all. Everything it *did* report was healthy —
+//! no cooldowns, an idle slot pool, no open breaker, dispatch not paused — so
+//! reading it actively pointed away from the fault. Diagnosis required ssh to
+//! the node and `grep readiness=` over container logs.
+//!
+//! `AppState.inner.build_admission` was same-crate the whole time. It is now
+//! reported, including the full set of unsatisfied readiness gates.
+//!
+//! # A note on `/health`
+//!
+//! `/health` returns `{"status":"ok"}` unconditionally and still does. That is
+//! deliberate and is left alone here: it is a Kubernetes liveness/readiness
+//! probe, and a process that is up and serving is genuinely live. Making it
+//! fail on a closed admission gate would make the kubelet restart the pod, and
+//! a restart is precisely what re-armed the settle window on 2026-07-29 and
+//! extended the outage by ten more minutes. A wedged admission gate is a
+//! *board* health problem, not a *process* health problem, and the two must
+//! not share a status code. `/debug/dispatch-state` (admin-authenticated) and
+//! `board_health` are the right surfaces, and both now carry it.
+
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -43,6 +69,9 @@ async fn debug_dispatch_state(
     .await
     .map_err(internal_error)?;
     let paused = djinn_agent::dispatch_pause::debug_view(&pause_state);
+
+    // `None` only when admission is Off and no controller exists. Every other
+    // shape — including a controller that is denying everything — reports.
 
     let totals = DebugTotals {
         cooldowns_active: coordinator_snapshot.cooldowns.len(),

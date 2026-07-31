@@ -67,23 +67,91 @@ scipCache:
   maxIdleHours: 168
 
 # -----------------------------------------------------------------------------
-# Build admission
+# Kueue prerequisite topology
 # -----------------------------------------------------------------------------
-# Admission controls the combined task-run and warm-build concurrency cap. The
-# server receives both values as literal environment variables so its startup
-# validation has an auditable chart configuration surface. `enforce` requires a
-# single active server and a non-overlapping Deployment rollout; `off` and
-# `observe` deliberately retain the normal availability-first rollout.
-buildAdmission:
-  mode: observe
-  maxBuildTaskRuns: 3
+# The exact pods quota for Kueue's inert prerequisite queues; task-run and warm
+# Jobs are not selected for Kueue admission until the later cutover release.
+kueue:
+  # Render the ResourceFlavor / ClusterQueue / LocalQueue topology.
+  #
+  # OFF by default because the topology is `kueue.x-k8s.io/v1beta1`, and a
+  # cluster without Kueue rejects those objects — which used to make this whole
+  # chart un-installable anywhere Kueue was absent. Install the prerequisite
+  # release first (`deploy/helm/djinn-prereqs`, see deploy/kueue/README.md and
+  # docs/deploy/kubernetes.md), then set this true. Note that the Kueue
+  # controller must be READY, not merely installed: ClusterQueue and LocalQueue
+  # carry a conversion webhook, so applying even a v1beta1 object needs the
+  # webhook service serving. Install the prerequisite with `--wait`.
+  #
+  # This is an explicit value rather than a `.Capabilities.APIVersions` probe on
+  # purpose: capability probing is empty under `helm template` (what Tilt uses),
+  # so it would silently omit the topology in local dev. With this flag, a true
+  # value on a Kueue-less cluster fails the install loudly instead.
+  #
+  # Enabling it does NOT arm anything: no Job carries a queue name and no
+  # namespace is Kueue-managed. Arming is the separate `armed` flag below.
+  enabled: false
+  buildPods: 3
+
+  # Arm Kueue admission for build Jobs (cutover epic 4c9q, slice S1).
+  #
+  # This single value drives BOTH halves of the capture contract, and they can
+  # never be split onto separate flags:
+  #   1. the `djinn.io/kueue-managed` label on the Namespace
+  #      (templates/namespace.yaml) — Kueue captures Jobs ONLY in a namespace
+  #      carrying it;
+  #   2. `DJINN_KUEUE_ARMED` on djinn-server, which makes the task-run, warm and
+  #      standalone-SCIP renderers create their Jobs `suspend: true` with a
+  #      `kueue.x-k8s.io/queue-name` label.
+  #
+  # `suspend: true` is NOT inert. A suspended Job in an UNLABELLED namespace is
+  # never captured, so nothing ever unsuspends it and every build Job hangs
+  # forever. That is why both halves hang off this one value.
+  #
+  # INVARIANT: armed implies enabled. `armed: true` with `enabled: false` fails
+  # the render — arming with no ClusterQueue to admit into is the same hang.
+  #
+  # INVARIANT: armed requires a namespace this chart can label. With
+  # `namespace.create: false` the chart renders no Namespace object and
+  # therefore CANNOT apply `djinn.io/kueue-managed`, so that combination fails
+  # the render unless you acknowledge you have labelled it yourself — see
+  # `namespaceLabelledExternally` below.
+  #
+  # Image builds stay deliberately unarmed at every value of this flag: an image
+  # build is an upstream dependency of a task-run, so sharing one ClusterQueue
+  # creates a priority-inversion deadlock.
+  armed: false
+
+  # Operator acknowledgement that an EXTERNALLY MANAGED namespace already
+  # carries `djinn.io/kueue-managed=true`.
+  #
+  # Only consulted when `armed: true` AND `namespace.create: false`. In that
+  # combination the chart renders no Namespace object, so it cannot apply the
+  # label Kueue requires in order to capture anything — while still setting
+  # `DJINN_KUEUE_ARMED`, which makes every task-run, warm and standalone-SCIP
+  # Job render `suspend: true`. Nothing captures those Jobs, so nothing
+  # unsuspends them, and every build hangs forever. The chart therefore REFUSES
+  # that combination outright unless you set this true.
+  #
+  # Before setting it:
+  #     kubectl label namespace <ns> djinn.io/kueue-managed=true
+  #
+  # This value is an unverified CLAIM at render time — Helm cannot see cluster
+  # state. The claim is checked for real at djinn-server startup: the server
+  # GETs its own namespace and, when the label is absent, DISARMS itself and
+  # logs the reason rather than rendering Jobs that would hang (see
+  # `server/crates/djinn-k8s/src/kueue_preflight.rs`). This flag buys you an
+  # install; it does not buy you capture.
+  #
+  # Leave false when `namespace.create: true` — the chart applies the label
+  # itself and the acknowledgement is inert.
+  namespaceLabelledExternally: false
 
 # -----------------------------------------------------------------------------
 # Per-invocation CPU lease (cgroup launcher)
 # -----------------------------------------------------------------------------
-# The other half of the throughput semaphore. `buildAdmission` bounds HOW MANY
-# task-runs may build concurrently; this bounds how much CPU each one gets while
-# it is building, per invocation rather than per pod.
+# The throughput semaphore. This bounds how much CPU each task-run gets while it
+# is building, per invocation rather than per pod.
 #
 # Why per-invocation: a static pod cap strands capacity. A worker holds its slot
 # through LLM streaming while compiling nothing, planners never compile at all,
@@ -92,14 +160,14 @@ buildAdmission:
 # is lifted to the pod's full CPU limit only once it demonstrates it is actually
 # CPU-hungry.
 #
-#   required  (default) — render the cgroup-launcher sidecar. The launcher
+#   required            — render the cgroup-launcher sidecar. The launcher
 #                         establishes its own delegated cgroup v2 root at
 #                         startup, which needs `SYS_ADMIN` plus an AppArmor
 #                         opt-out for the duration of that bootstrap; it drops
 #                         the capability irreversibly out of its bounding set
 #                         before the broker accepts any work, which is the only
 #                         layer under it and is verified at runtime.
-#   disabled            — explicit local/development compatibility: no sidecar,
+#   disabled  (default) — explicit local/development compatibility: no sidecar,
 #                         cgroup leaf, or lease; shell commands run in-process
 #                         at the pod's own quota.
 #
@@ -116,11 +184,37 @@ buildAdmission:
 # Every precondition fails CLOSED: an unusable render is refused at dispatch
 # before a Job is submitted, and a launcher that cannot establish its delegation
 # exits non-zero before binding its socket.
+#
+# WHY THE DEFAULT IS `disabled` — READ BEFORE CHANGING IT
+# -------------------------------------------------------
+# `required` is not a value this chart can default to on its own, because an
+# armed launcher is only half of a pair. `validate_enforcement_render` refuses
+# to dispatch when `cgroupLauncher.mode: required` is paired with
+# `cgroupWritable.taskRuns.enabled: false`, and that pairing was this file's
+# default through v0.7.25: a fresh `helm install` with stock values could not
+# dispatch a single task on any node, and production went down for exactly that
+# reason on 2026-07-29. The two knobs must move together or not at all.
+#
+# Arming is therefore an explicit, three-line act with node prerequisites:
+#
+#   cgroupLauncher:  { mode: required }
+#   cgroupWritable:  { runtimeClass: { enabled: true }, taskRuns: { enabled: true } }
+#
+# and only after the nodes pass
+# `deploy/node/k3s/djinn-cgroup-writable-conformance.sh` and carry
+# `djinn.io/cgroup-writable=true` — otherwise the RuntimeClass assignment
+# leaves task-run Pods unschedulable, which is a slower failure but a failure
+# all the same. Defaulting the OTHER way (arming everything out of the box)
+# would ship precisely that.
+#
+# `deploy/preflight/render-gate.sh` runs the real dispatch validator against a
+# real render; run it against the values you are about to deploy before you
+# deploy them.
 cgroupLauncher:
-  # Production task-runs must use the brokered invocation-leaf path. Set this
-  # explicitly to `disabled` only for local/development environments where the
-  # launcher runtime profile is intentionally unavailable.
-  mode: required
+  # Production task-runs should use the brokered invocation-leaf path, but must
+  # opt in together with `cgroupWritable` above. The stock default is the
+  # prerequisite-free profile that any cluster can actually dispatch.
+  mode: disabled
 
 # -----------------------------------------------------------------------------
 # Writable cgroup preparation rollout
@@ -134,6 +228,11 @@ cgroupLauncher:
 # only makes the class available; it neither changes launcher privileges nor
 # assigns it to task-run Pods. taskRuns may only be enabled together with
 # runtimeClass in the activation release.
+#
+# `taskRuns.enabled` is also the other half of `cgroupLauncher.mode` above:
+# `required` + `taskRuns.enabled: false` is refused at dispatch
+# (`RenderValidationError::MissingDelegatedRuntimeClass`) and produces zero
+# Jobs, which is the outage this default pairing caused on 2026-07-29.
 cgroupWritable:
   runtimeClass:
     enabled: false
@@ -143,9 +242,9 @@ cgroupWritable:
 # -----------------------------------------------------------------------------
 # Server deployment
 # -----------------------------------------------------------------------------
-# Keep this availability-first rolling update for off/observe. When enabling
-# buildAdmission.mode=enforce, change this to Recreate or to RollingUpdate with
-# maxSurge: 0 and maxUnavailable: 1; the chart rejects every other topology.
+# Availability-first rolling update. Coordinator leadership is gated by a
+# Postgres advisory lock, so a brief two-pod overlap during a deploy is safe and
+# no topology is forbidden: replicas and rollout settings are free knobs.
 server:
   replicas: 1
   # jemalloc configuration for every djinn-server process in the Deployment,
@@ -667,32 +766,6 @@ env:
   # account type `User`) as well as an organization. Intended for local/solo
   # evaluation; production remains organization-only by default.
   allowUserInstallations: false
-
-# -----------------------------------------------------------------------------
-# Catalog service-wrapper image identities (ij6g)
-# -----------------------------------------------------------------------------
-# `server/docker/build-wrapper-images.sh` builds the three catalog wrapper
-# images (Postgres/Redis/RabbitMQ) and writes a manifest recording the digest
-# buildx ACTUALLY pushed for each one. Paste that manifest here and the chart
-# projects it into the server container as a file, pointing
-# DJINN_WRAPPER_IMAGE_MANIFEST at it. On boot the image controller
-# (`reconcile_wrapper_catalog_from_env`) records each identity into
-# `service_presets`, so strict canonical verification can resolve
-# `{wrapper_image}@{digest}` for attempt-scoped service leases.
-#
-# Accepts either the manifest JSON as a string or the equivalent YAML mapping
-# (`{entries: [{preset_id, wrapper_image, image_digest}, ...]}`); both render
-# to the same JSON file.
-#
-# Digests must be the real `sha256:<64 hex>` the registry returned —
-# `ServicePresetRepository::set_wrapper_identity` rejects mutable or malformed
-# identities before any write, so a placeholder can never become deployable.
-# Empty (the default) renders no ConfigMap and no env var: the controller then
-# leaves wrapper digests unpopulated and strict resolution stays fail-closed.
-# Left null rather than "" so overriding it with the mapping form doesn't make
-# Helm's coalesce warn about replacing a scalar with a table.
-serviceWrappers:
-  imageManifest: null
 
 # Arbitrary extra env injected into the server container. Useful for ad-hoc
 # tuning knobs without re-templating.

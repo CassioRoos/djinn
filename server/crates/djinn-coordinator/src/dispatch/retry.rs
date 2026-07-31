@@ -394,8 +394,10 @@ impl CoordinatorActor {
         created_by_user_id: Option<&str>,
         base_role: &str,
     ) -> Vec<String> {
-        self.resolve_user_model_priority_with_lane(created_by_user_id, base_role, None)
-            .await
+        poll_stack::boxed(|| {
+            self.resolve_user_model_priority_with_lane(created_by_user_id, base_role, None)
+        })
+        .await
     }
 
     /// Resolve a `provider/model` list for a DB role's `model_preference`.
@@ -548,8 +550,10 @@ impl CoordinatorActor {
             task.reopen_count
         );
         tracing::Span::current().record("attempt", quality_strikes);
-        self.route_planner_intervention(task, "worker", &reason, None, quality_strikes)
-            .await
+        poll_stack::boxed(|| {
+            self.route_planner_intervention(task, "worker", &reason, None, quality_strikes)
+        })
+        .await
     }
 
     /// Trigger B: route a task cycling on same-role redispatches to a Planner
@@ -615,8 +619,75 @@ impl CoordinatorActor {
              work on the task branch is already sufficient or the task is moot/duplicate.",
             task.status, task.reopen_count
         );
-        self.route_planner_intervention(task, role, &reason, None, task.reopen_count)
+        poll_stack::boxed(|| {
+            self.route_planner_intervention(task, role, &reason, None, task.reopen_count)
+        })
+        .await
+    }
+
+    /// Is the model this task last ran on currently auto-disabled by its own
+    /// health breaker, for the task creator's scope?
+    ///
+    /// The `(scope, model)` breaker trips only after a run of consecutive
+    /// failures on THAT model across every task using it — which makes a tripped
+    /// breaker positive evidence that the failures belong to the model rather
+    /// than to any one task's transcript. Trigger D exists for the opposite
+    /// situation (a task whose own request the provider keeps rejecting), so it
+    /// must stand down while the breaker is blaming the model.
+    ///
+    /// Uses the two pieces of state the coordinator already owns: the
+    /// `HealthTracker` it shares with the slot runners (the same handle
+    /// `is_throttle_cooling` / `is_available` are consulted through on the
+    /// dispatch path) and the task's most recent session for this role, whose
+    /// `model_id` names the model that just failed. Fails OPEN (returns `false`,
+    /// i.e. escalation proceeds) when there is no session yet or the lookup
+    /// errors — this is a backstop over the call-site classification, never the
+    /// primary gate.
+    async fn provider_breaker_blames_model(
+        &self,
+        task: &djinn_core::models::Task,
+        role: &'static str,
+    ) -> bool {
+        let session_repo = djinn_db::SessionRepository::new(
+            self.db.clone(),
+            crate::events::event_bus_for(&self.events_tx),
+        );
+        let model_id = match session_repo
+            .latest_model_for_task_role(&task.id, role)
             .await
+        {
+            Ok(Some(model)) if !model.trim().is_empty() => model,
+            Ok(_) => return false,
+            Err(e) => {
+                tracing::warn!(
+                    task_id = %task.short_id,
+                    role,
+                    error = %e,
+                    "CoordinatorActor: provider-failure escalation could not resolve the last \
+                     model for the task; proceeding without the breaker guard"
+                );
+                return false;
+            }
+        };
+        // Same scope the dispatch path keys the breaker on: the task creator
+        // (`tasks.created_by_user_id`), passed as `Some(..)` exactly as
+        // `dispatch_ready_tasks` does, so we read the very bucket the failing
+        // dispatch wrote to.
+        let scope = Some(task.created_by_user_id.as_str());
+        let health = self.health.model_health(scope, &model_id);
+        if health.auto_disabled {
+            tracing::info!(
+                task_id = %task.short_id,
+                role,
+                model_id = %model_id,
+                consecutive_failures = health.consecutive_failures,
+                cooldown_seconds_remaining = health.cooldown_seconds_remaining,
+                "CoordinatorActor: skipping provider-failure planner escalation — the model's \
+                 health breaker is auto-disabled for this scope, so the fault is the model's, \
+                 not the task's"
+            );
+        }
+        health.auto_disabled
     }
 
     /// Trigger D: consecutive provider-error FAILED sessions without progress.
@@ -639,13 +710,28 @@ impl CoordinatorActor {
     /// when an intervention was routed (the caller skips the ordinary backoff
     /// ladder for this reappearance); `false` while still below threshold.
     ///
-    /// Callers gate this on a genuine, non-throttle typed provider failure — a
-    /// transient throttle must decay on the cooldown ladder, not escalate.
+    /// Callers gate this on a genuine, TASK-ATTRIBUTABLE typed provider failure
+    /// — neither a throttle nor a transient provider fault (5xx / transport
+    /// death), both of which must decay on the cooldown ladder rather than
+    /// escalate (see [`crate::types::stored_streak_after_failure`]).
+    ///
+    /// Defense in depth: independently of that call-site gate, this refuses to
+    /// escalate while the model the task last ran on is auto-disabled by its own
+    /// health breaker for the task creator's scope. A tripped model-wide breaker
+    /// is direct evidence the fault belongs to the MODEL, not the task — during
+    /// the `2gq7` incident `model_health` already showed
+    /// `openai/gpt-5.6-sol` auto-disabled with 7 consecutive failures while the
+    /// coordinator was minting a planner-remediation task blaming the task's
+    /// transcript. This backstop holds even if a future classification regresses
+    /// or a version-skewed worker reports the coarser old class.
     pub(crate) async fn maybe_escalate_provider_failure_streak(
         &mut self,
         task: &djinn_core::models::Task,
         role: &'static str,
     ) -> bool {
+        if poll_stack::boxed(|| self.provider_breaker_blames_model(task, role)).await {
+            return false;
+        }
         let strike_count = {
             let streak = self
                 .provider_failure_streak
@@ -679,11 +765,15 @@ impl CoordinatorActor {
         );
         let intervention_reason = format!(
             "Task failed on {strike_count} consecutive sessions with a terminal \
-             provider/session error and no durable status progress between them (status \
-             `{}`). The redispatched worker reproduces the same failure each time (e.g. a \
-             poisoned resume transcript that the provider rejects, or an unusable \
-             credential), so it is being handed to the Planner to decompose, rescope, or \
-             close rather than redispatched again.",
+             REQUEST-attributable provider error (the provider rejected this task's request \
+             body, or returned output that could not be parsed) and no durable status \
+             progress between them (status `{}`). Transient provider faults — 5xx / \
+             overloaded backends, transport deaths — and throttles are excluded from this \
+             streak and decay on the redispatch cooldown ladder instead, so the failure \
+             above is one the redispatched worker reproduces from the task's own state (for \
+             example a poisoned resume transcript the provider keeps rejecting). It is being \
+             handed to the Planner to decompose, rescope, or close rather than redispatched \
+             again.",
             task.status
         );
 
@@ -692,15 +782,19 @@ impl CoordinatorActor {
         self.provider_failure_streak.remove(&task.id);
         self.dispatch_failure_streak.remove(&task.id);
         self.dispatch_cooldowns.remove(&task.id);
-        self.clear_durable_dispatch_backoff_state(
-            &task.id,
-            Some(&task.short_id),
-            "failure_streak_planner_intervention_handoff_clear",
-        )
+        poll_stack::boxed(|| {
+            self.clear_durable_dispatch_backoff_state(
+                &task.id,
+                Some(&task.short_id),
+                "failure_streak_planner_intervention_handoff_clear",
+            )
+        })
         .await;
 
-        self.route_loop_guard_planner_intervention(&task.id, role, &intervention_reason)
-            .await
+        poll_stack::boxed(|| {
+            self.route_loop_guard_planner_intervention(&task.id, role, &intervention_reason)
+        })
+        .await
     }
 
     /// Trigger C: a worker/reviewer run completed degenerate because the
@@ -737,8 +831,10 @@ impl CoordinatorActor {
             }
         };
 
-        self.route_planner_intervention(&task, role, reason, None, task.reopen_count)
-            .await
+        poll_stack::boxed(|| {
+            self.route_planner_intervention(&task, role, reason, None, task.reopen_count)
+        })
+        .await
     }
 
     /// uv3p Part B: what the fleet actually did since the current intervention
@@ -1295,13 +1391,16 @@ impl CoordinatorActor {
             .quality_reopen_count(&task.id)
             .await
             .unwrap_or(task.intervention_count);
-        self.park_source_human_review_with_dossier(
-            task,
-            &format!("Arbitration deadline expired for hold cycle {hold_cycle}"),
-            quality_strikes,
-            Some(dossier.clone()),
-            &dossier,
-        )
+        let park_reason = format!("Arbitration deadline expired for hold cycle {hold_cycle}");
+        poll_stack::boxed(|| {
+            self.park_source_human_review_with_dossier(
+                task,
+                &park_reason,
+                quality_strikes,
+                Some(dossier.clone()),
+                &dossier,
+            )
+        })
         .await
     }
     /// Shared intervention router behind triggers A and B: second-strike
@@ -1343,8 +1442,11 @@ impl CoordinatorActor {
             // unconsumed row). A genuinely in-flight arbiter is left to finish
             // — it may still approve or supersede — and is separately bounded
             // by the 24h arbitration deadline and the decision-failure cap.
-            let final_disposition = self.arbiter_hold_cycle_ceiling_reached(task).await;
-            if final_disposition && self.hold_cycle_ceiling_already_recorded(&task.id).await {
+            let final_disposition =
+                poll_stack::boxed(|| self.arbiter_hold_cycle_ceiling_reached(task)).await;
+            if final_disposition
+                && poll_stack::boxed(|| self.hold_cycle_ceiling_already_recorded(&task.id)).await
+            {
                 let dossier = serde_json::json!({
                     "kind": "final_arbiter_reentry",
                     "hold_description": "The one-shot final arbiter disposition already ran",
@@ -1370,13 +1472,13 @@ impl CoordinatorActor {
             // a rescope, before ANY post-intervention session was ever dispatched.
             // Compute what actually happened since the intervention/hold release
             // and refuse to park on evidence the fleet never tried.
-            let history = self.post_intervention_history(task).await;
+            let history = poll_stack::boxed(|| self.post_intervention_history(task)).await;
 
             // Build the attempt ledger for inclusion in arbiter dossiers.
             // This captures all post-intervention attempt rows (all roles)
             // so operator-facing arbitration payloads consume the durable
             // attempt rows rather than reassembling bespoke history objects.
-            let attempt_ledger = self.attempt_ledger_for_task(task).await;
+            let attempt_ledger = poll_stack::boxed(|| self.attempt_ledger_for_task(task)).await;
 
             // CI staleness check (2vxr): CI evidence whose head SHA predates
             // the latest submitted work must not serve as the park-triggering
@@ -1403,14 +1505,16 @@ impl CoordinatorActor {
                     .as_deref()
                     .filter(|f| !f.is_empty())
             {
-                match self.park_fingerprint_seen(task, fingerprint).await {
+                match poll_stack::boxed(|| self.park_fingerprint_seen(task, fingerprint)).await {
                     Ok(false) => {
-                        self.record_park_redispatch_marker(
-                            task,
-                            "first_occurrence_fingerprint",
-                            Some(fingerprint),
-                            history.non_attempt_models.len(),
-                        )
+                        poll_stack::boxed(|| {
+                            self.record_park_redispatch_marker(
+                                task,
+                                "first_occurrence_fingerprint",
+                                Some(fingerprint),
+                                history.non_attempt_models.len(),
+                            )
+                        })
                         .await;
                         tracing::warn!(
                             task_id = %task.short_id,
@@ -1438,21 +1542,43 @@ impl CoordinatorActor {
             // Below the bound, redispatch with forced model rotation instead of
             // consuming the final strike (dispatch-time exclusion in
             // task_dispatch.rs drops the models that just failed).
+            //
+            // Cumulative decline bound (task 6tlg): `non_attempt_models` excludes
+            // infra outcomes (a session that exits `failed` is booked `crashed`)
+            // AND is deduplicated by model, so a task whose every session dies the
+            // same infrastructure death holds this counter at a fixed value below
+            // the threshold indefinitely — 6tlg recorded ten consecutive declines
+            // reading `non_attempt_count: 1` over nine hours. The gy53 hold-cycle
+            // ceiling above cannot catch that: it reads the arbitration ledger's
+            // prospective cycle, which a guard that declines BEFORE creating an
+            // arbitration row never advances. Bound the decline on the durable
+            // markers this rung itself writes, scoped to the current intervention
+            // epoch so a genuine Planner intervention re-arms the budget.
+            let prior_declines = self
+                .no_attempted_remediation_decline_count(&task.id, task.intervention_count)
+                .await;
             if !final_disposition
-                && !history.any_submitted
-                && history.non_attempt_models.len() < NON_ATTEMPT_PARK_THRESHOLD
-            {
-                self.record_park_redispatch_marker(
-                    task,
-                    "no_attempted_remediation",
-                    None,
+                && should_decline_no_attempted_remediation_park(
+                    history.any_submitted,
                     history.non_attempt_models.len(),
+                    prior_declines,
                 )
+            {
+                poll_stack::boxed(|| {
+                    self.record_park_redispatch_marker(
+                        task,
+                        NO_ATTEMPTED_REMEDIATION_KIND,
+                        None,
+                        history.non_attempt_models.len(),
+                    )
+                })
                 .await;
                 tracing::warn!(
                     task_id = %task.short_id,
                     intervention_count = task.intervention_count,
                     non_attempt_models = ?history.non_attempt_models,
+                    prior_declines,
+                    decline_bound = MAX_PARK_REDISPATCH_DECLINES,
                     "uv3p: human-park rung declined to park — no post-intervention session reached submit_work yet; redispatching with forced model rotation instead of parking"
                 );
                 return false;
@@ -1465,8 +1591,10 @@ impl CoordinatorActor {
             // strike. If the task is in needs_task_review/in_task_review with no
             // rejection newer than the submission, do not park.
             if !final_disposition && history.any_submitted && history.submission_pending_review {
-                self.record_park_redispatch_marker(task, "submission_pending_review", None, 0)
-                    .await;
+                poll_stack::boxed(|| {
+                    self.record_park_redispatch_marker(task, "submission_pending_review", None, 0)
+                })
+                .await;
                 tracing::warn!(
                     task_id = %task.short_id,
                     task_status = %task.status,
@@ -1869,26 +1997,30 @@ impl CoordinatorActor {
             match create_result {
                 TryCreateResult::Created(_) => {
                     if final_disposition {
-                        self.record_hold_cycle_ceiling_final_dispatch(
-                            task,
-                            role,
-                            quality_strikes,
-                            hold_cycle,
-                        )
+                        poll_stack::boxed(|| {
+                            self.record_hold_cycle_ceiling_final_dispatch(
+                                task,
+                                role,
+                                quality_strikes,
+                                hold_cycle,
+                            )
+                        })
                         .await;
                     }
                     // Arbiter dispatch path — fresh arbitration row created.
-                    self.dispatch_arbiter_second_strike(
-                        task,
-                        hold_cycle,
-                        quality_strikes,
-                        &reason,
-                        role,
-                        &history,
-                        &attempt_ledger,
-                        mirror_head_sha.as_deref(),
-                        &failing_ci_job_ids,
-                    )
+                    poll_stack::boxed(|| {
+                        self.dispatch_arbiter_second_strike(
+                            task,
+                            hold_cycle,
+                            quality_strikes,
+                            &reason,
+                            role,
+                            &history,
+                            &attempt_ledger,
+                            mirror_head_sha.as_deref(),
+                            &failing_ci_job_ids,
+                        )
+                    })
                     .await;
                     // Log the arbiter_dispatched outbox payload — only on
                     // initial creation so outbox replay (AlreadyExistsUnconsumed)
@@ -2057,11 +2189,13 @@ impl CoordinatorActor {
         self.dispatch_cooldowns.remove(&task.id);
         self.last_dispatched.remove(&task.id);
         self.inflight_dispatches.remove(&task.id);
-        self.clear_durable_dispatch_backoff_state(
-            &task.id,
-            Some(&task.short_id),
-            "planner_intervention_handoff_clear",
-        )
+        poll_stack::boxed(|| {
+            self.clear_durable_dispatch_backoff_state(
+                &task.id,
+                Some(&task.short_id),
+                "planner_intervention_handoff_clear",
+            )
+        })
         .await;
 
         // Append the merge-queue lane facts (run id, failing checks,
@@ -2079,8 +2213,10 @@ impl CoordinatorActor {
             Some(sections) => format!("{reason}\n\n**CI Failure Details:**\n{sections}"),
             None => reason.to_string(),
         };
-        self.dispatch_planner_escalation(&task.id, &enriched_reason, &task.project_id)
-            .await;
+        poll_stack::boxed(|| {
+            self.dispatch_planner_escalation(&task.id, &enriched_reason, &task.project_id)
+        })
+        .await;
         true
     }
 
@@ -2282,11 +2418,13 @@ impl CoordinatorActor {
         self.dispatch_cooldowns.remove(&task.id);
         self.last_dispatched.remove(&task.id);
         self.inflight_dispatches.remove(&task.id);
-        self.clear_durable_dispatch_backoff_state(
-            &task.id,
-            Some(&task.short_id),
-            "planner_second_strike_arbiter_dispatch",
-        )
+        poll_stack::boxed(|| {
+            self.clear_durable_dispatch_backoff_state(
+                &task.id,
+                Some(&task.short_id),
+                "planner_second_strike_arbiter_dispatch",
+            )
+        })
         .await;
         // Interrupt any running session for this task so parking it
         // actually frees the dispatch slot.
@@ -2444,7 +2582,7 @@ impl CoordinatorActor {
             enriched_reason.push_str("\n\nArbiter re-entry / failure dossier:\n");
             enriched_reason.push_str(&dossier_text);
         }
-        self.park_source_human_review(task, &enriched_reason, quality_strikes)
+        poll_stack::boxed(|| self.park_source_human_review(task, &enriched_reason, quality_strikes))
             .await
     }
 
@@ -2538,7 +2676,7 @@ impl CoordinatorActor {
         task: &djinn_core::models::Task,
         reason: &str,
     ) -> bool {
-        let prior = self.planner_escalation_count(&task.id).await;
+        let prior = poll_stack::boxed(|| self.planner_escalation_count(&task.id)).await;
         if prior >= MAX_AUTONOMOUS_ESCALATIONS {
             let terminal_reason = format!(
                 "Autonomous remediation ladder exhausted: {prior} planner-park escalations already \
@@ -2552,7 +2690,7 @@ impl CoordinatorActor {
                 ceiling = MAX_AUTONOMOUS_ESCALATIONS,
                 "CoordinatorActor: autonomous-escalation ceiling reached — terminally failing task (no human park)"
             );
-            self.terminally_fail_task(task, "coordinator", &terminal_reason)
+            poll_stack::boxed(|| self.terminally_fail_task(task, "coordinator", &terminal_reason))
                 .await;
             return false;
         }
@@ -2560,14 +2698,16 @@ impl CoordinatorActor {
         // only if it isn't already held), THEN park the source to `open`. The
         // blocker is added before the park, so the open task is never
         // dispatchable without its blocker in place.
-        self.create_remediation_task(
-            &task.id,
-            reason,
-            &task.project_id,
-            RemediationKind::PlannerEscalation,
-        )
+        poll_stack::boxed(|| {
+            self.create_remediation_task(
+                &task.id,
+                reason,
+                &task.project_id,
+                RemediationKind::PlannerEscalation,
+            )
+        })
         .await;
-        self.park_source_open(&task.id, reason).await;
+        poll_stack::boxed(|| self.park_source_open(&task.id, reason)).await;
         true
     }
 
@@ -2711,7 +2851,7 @@ impl CoordinatorActor {
 
         // Durable one-shot marker. Re-entry sees this marker and routes directly
         // to the Planner escalation instead of dispatching another final arbiter.
-        if !self.hold_cycle_ceiling_already_recorded(&task.id).await {
+        if !poll_stack::boxed(|| self.hold_cycle_ceiling_already_recorded(&task.id)).await {
             let payload = serde_json::json!({
                 "event": "arbiter_hold_cycle_ceiling",
                 "task_id": task.short_id,
@@ -2748,13 +2888,42 @@ impl CoordinatorActor {
                 djinn_telemetry::arbiter::PARK_REASON_HOLD_CYCLE_CEILING,
                 djinn_telemetry::arbiter::PARK_OUTCOME_SUCCESS,
             );
-            self.record_task_parked_metric(task, quality_strikes).await;
+            poll_stack::boxed(|| self.record_task_parked_metric(task, quality_strikes)).await;
         }
     }
 
     /// Has the hold-cycle ceiling already been recorded for this task?
     /// Fail-open (returns `false`) on a query error: a duplicate audit entry is
     /// far cheaper than losing the record entirely.
+    /// How many `no_attempted_remediation` park declines this task already
+    /// recorded in the CURRENT intervention epoch (task 6tlg).
+    ///
+    /// Reads the rung's own durable [`PARK_REDISPATCH_MARKER`] rows, so the
+    /// count advances exactly once per trip around the loop it bounds — unlike
+    /// the model-deduplicated, infra-excluding `non_attempt_models` the decline
+    /// itself measures, which can be pinned below its threshold forever.
+    ///
+    /// A read error returns 0, which fails OPEN toward the pre-existing decline
+    /// behavior: a DB blip must never park a task on evidence nobody read. The
+    /// `limit` sits an order of magnitude above the bound so a task cannot
+    /// escape it by burying its declines under newer markers of another kind.
+    async fn no_attempted_remediation_decline_count(
+        &self,
+        task_id: &str,
+        intervention_count: i64,
+    ) -> usize {
+        self.task_repo()
+            .query_activity(ActivityQuery {
+                task_id: Some(task_id.to_owned()),
+                event_type: Some(PARK_REDISPATCH_MARKER.to_string()),
+                limit: 50,
+                ..ActivityQuery::default()
+            })
+            .await
+            .map(|entries| no_attempted_remediation_declines(&entries, intervention_count))
+            .unwrap_or(0)
+    }
+
     async fn hold_cycle_ceiling_already_recorded(&self, task_id: &str) -> bool {
         self.task_repo()
             .query_activity(ActivityQuery {
@@ -2797,11 +2966,13 @@ impl CoordinatorActor {
         self.dispatch_cooldowns.remove(&task.id);
         self.last_dispatched.remove(&task.id);
         self.inflight_dispatches.remove(&task.id);
-        self.clear_durable_dispatch_backoff_state(
-            &task.id,
-            Some(&task.short_id),
-            "planner_second_strike_hold_clear",
-        )
+        poll_stack::boxed(|| {
+            self.clear_durable_dispatch_backoff_state(
+                &task.id,
+                Some(&task.short_id),
+                "planner_second_strike_hold_clear",
+            )
+        })
         .await;
         // Interrupt any running session for this task so parking it actually
         // frees the dispatch slot (a parked task must not keep burning one).
@@ -2816,9 +2987,8 @@ impl CoordinatorActor {
                 "CoordinatorActor: failed to interrupt running sessions while parking second-strike task"
             );
         }
-        self.escalate_to_planner_or_terminally_fail(task, reason)
-            .await;
-        self.record_task_parked_metric(task, quality_strikes).await;
+        poll_stack::boxed(|| self.escalate_to_planner_or_terminally_fail(task, reason)).await;
+        poll_stack::boxed(|| self.record_task_parked_metric(task, quality_strikes)).await;
         true
     }
 
@@ -2852,8 +3022,15 @@ impl CoordinatorActor {
         reason: &str,
         project_id: &str,
     ) {
-        self.create_remediation_task(source_task_id, reason, project_id, RemediationKind::Planner)
-            .await;
+        poll_stack::boxed(|| {
+            self.create_remediation_task(
+                source_task_id,
+                reason,
+                project_id,
+                RemediationKind::Planner,
+            )
+        })
+        .await;
     }
 
     /// Create a remediation review task that blocks the stuck `source_task_id`,
@@ -2942,7 +3119,8 @@ impl CoordinatorActor {
                 // fresh DB + inflight-ledger snapshot so a just-recorded admission in
                 // this same tick is visible.
                 let model_ids: Vec<String> = if let Some(creator) = source_creator.as_deref() {
-                    let (running_by_model, running_by_lane) = self.effective_running_counts().await;
+                    let (running_by_model, running_by_lane) =
+                        poll_stack::boxed(|| self.effective_running_counts()).await;
                     let settings = djinn_db::UserSettingsRepository::new(self.db.clone())
                         .get(creator)
                         .await
@@ -2985,7 +3163,9 @@ impl CoordinatorActor {
                     model_ids
                 };
 
-                let Some(project_path) = self.project_path_for_id(project_id).await else {
+                let Some(project_path) =
+                    poll_stack::boxed(|| self.project_path_for_id(project_id)).await
+                else {
                     tracing::warn!(
                         project_id = %project_id,
                         source_task_id = %source_task_id,
@@ -3224,22 +3404,6 @@ impl CoordinatorActor {
             );
             return;
         };
-        let build_admission = match self
-            .begin_task_run_build_admission(
-                "planner",
-                &review_task.id,
-                review_task.reopen_count.max(0),
-                format!(
-                    "task-run-{}-{}",
-                    review_task.id,
-                    review_task.reopen_count.max(0)
-                ),
-            )
-            .await
-        {
-            Ok(permit) => permit,
-            Err(()) => return,
-        };
         let task_id = review_task.id.clone();
         let project_path_owned = project_path.clone();
         let outcome = self
@@ -3258,12 +3422,6 @@ impl CoordinatorActor {
                 },
             )
             .await;
-        self.finish_task_run_build_admission(
-            build_admission,
-            matches!(outcome, DispatchOutcome::Dispatched),
-        )
-        .await;
-
         match outcome {
             DispatchOutcome::Dispatched => {
                 tracing::info!(outcome = "ok", task_id = %review_task.short_id, role = "planner");
@@ -3294,13 +3452,15 @@ impl CoordinatorActor {
                     })
                     .cloned();
                 if let Some(model) = dispatched_model {
-                    self.record_inflight_dispatch(
-                        &review_task.id,
-                        Some(&review_task.short_id),
-                        Some(review_task.created_by_user_id.as_str()),
-                        &model,
-                        "planner",
-                    )
+                    poll_stack::boxed(|| {
+                        self.record_inflight_dispatch(
+                            &review_task.id,
+                            Some(&review_task.short_id),
+                            Some(review_task.created_by_user_id.as_str()),
+                            &model,
+                            "planner",
+                        )
+                    })
                     .await;
                 }
                 self.publish_status();

@@ -651,14 +651,27 @@ pub struct NewReadinessEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadinessRunDetail {
     pub run: ReadinessRunRow,
-    pub areas: Vec<ReadinessCompositionAreaRow>,
-    pub attempts: Vec<ReadinessAreaAttemptRow>,
-    pub findings: Vec<ReadinessGuardrailFindingRow>,
-    pub outputs: Vec<ReadinessAreaResultOutputRow>,
-    pub suggestions: Vec<ReadinessRemediationSuggestionRow>,
+    pub areas: Vec<ReadinessRunDetailArea>,
+    /// Persisted aggregation output, ordered by frozen area identity.
     pub area_scores: Vec<ReadinessAreaScoreRow>,
+    /// Absent until aggregation persists the run's single project score.
     pub project_score: Option<ReadinessProjectScoreRow>,
+    /// One canonical persisted suggestion per run/dedupe key.
+    pub suggestions: Vec<ReadinessRemediationSuggestionRow>,
+    /// Append-only lifecycle history ordered by creation time and identity.
     pub events: Vec<ReadinessRunEventRow>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadinessRunDetailArea {
+    pub area: ReadinessCompositionAreaRow,
+    pub attempts: Vec<ReadinessRunDetailAttempt>,
+    pub accepted_findings: Vec<ReadinessGuardrailFindingRow>,
+    pub accepted_outputs: Vec<ReadinessAreaResultOutputRow>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadinessRunDetailAttempt {
+    pub attempt: ReadinessAreaAttemptRow,
+    pub is_current: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromRow)]
@@ -669,12 +682,117 @@ pub struct ReadinessAreaResultOutputRow {
     pub result: serde_json::Value,
     pub created_at: String,
 }
+/// Internal row shape for detail reads, which additionally carries the
+/// persisted identity used to mark the current attempt.
+#[derive(FromRow)]
+struct ReadinessCompositionAreaDetailRow {
+    id: String,
+    run_id: String,
+    area_key: String,
+    composition: serde_json::Value,
+    path_scopes: serde_json::Value,
+    frozen_at: String,
+    status: String,
+    current_attempt_id: Option<String>,
+}
+
+impl From<ReadinessCompositionAreaDetailRow> for ReadinessCompositionAreaRow {
+    fn from(row: ReadinessCompositionAreaDetailRow) -> Self {
+        Self {
+            id: row.id,
+            run_id: row.run_id,
+            area_key: row.area_key,
+            composition: row.composition,
+            path_scopes: row.path_scopes,
+            frozen_at: row.frozen_at,
+            status: row.status,
+        }
+    }
+}
+
 pub struct ReadinessRepository {
     db: Database,
 }
 impl ReadinessRepository {
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+    /// Reads frozen composition, full attempt history, current accepted output, and
+    /// persisted lifecycle and aggregation projections in explicit stable order.
+    pub async fn run_detail(&self, run_id: &str) -> Result<Option<ReadinessRunDetail>> {
+        self.db.ensure_initialized().await?;
+        let Some(run) = sqlx::query_as("SELECT id,project_id,idempotency_key,status,repository_snapshot,skill_name,skill_version,expected_area_count,created_at,completed_at FROM readiness_runs WHERE id=$1").bind(run_id).fetch_optional(self.db.pool()).await? else { return Ok(None); };
+        let areas: Vec<ReadinessCompositionAreaDetailRow> = sqlx::query_as("SELECT id,run_id,area_key,composition,path_scopes,frozen_at,status,current_attempt_id FROM readiness_composition_areas WHERE run_id=$1 ORDER BY area_key,id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let attempts: Vec<ReadinessAreaAttemptRow> = sqlx::query_as("SELECT a.id,a.run_id,a.area_id,a.attempt_number,a.correlation_key,a.status,a.payload_digest,a.created_at,a.terminal_at FROM readiness_area_attempts a JOIN readiness_composition_areas area ON area.id=a.area_id WHERE a.run_id=$1 ORDER BY area.area_key,area.id,a.attempt_number,a.id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let findings: Vec<ReadinessGuardrailFindingRow> = sqlx::query_as("SELECT f.id,f.run_id,f.area_id,f.attempt_id,f.guardrail_key,f.status,f.severity,f.confidence,f.accepted,f.evidence,f.created_at FROM readiness_guardrail_findings f JOIN readiness_composition_areas area ON area.id=f.area_id AND area.current_attempt_id=f.attempt_id WHERE f.run_id=$1 AND f.accepted=true ORDER BY area.area_key,area.id,f.guardrail_key,f.id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let outputs: Vec<ReadinessAreaResultOutputRow> = sqlx::query_as("SELECT output.run_id,output.area_id,output.attempt_id,output.result,output.created_at FROM readiness_area_result_outputs output JOIN readiness_composition_areas area ON area.id=output.area_id AND area.current_attempt_id=output.attempt_id WHERE output.run_id=$1 ORDER BY area.area_key,area.id,output.attempt_id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let area_scores: Vec<ReadinessAreaScoreRow> = sqlx::query_as("SELECT run_id,area_id,score,applicable_weight,covered_weight,status,created_at FROM readiness_area_scores WHERE run_id=$1 ORDER BY area_id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let project_score: Option<ReadinessProjectScoreRow> = sqlx::query_as(
+            "SELECT run_id,score,band,created_at FROM readiness_project_scores WHERE run_id=$1",
+        )
+        .bind(run_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let suggestions: Vec<ReadinessRemediationSuggestionRow> = sqlx::query_as("SELECT id,run_id,dedupe_key,suggestion,created_at FROM readiness_remediation_suggestions WHERE run_id=$1 ORDER BY dedupe_key,id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let events: Vec<ReadinessRunEventRow> = sqlx::query_as("SELECT id,run_id,event_kind,payload,created_at FROM readiness_run_events WHERE run_id=$1 ORDER BY created_at,id").bind(run_id).fetch_all(self.db.pool()).await?;
+        let mut attempts_by_area: std::collections::HashMap<String, Vec<_>> =
+            std::collections::HashMap::new();
+        for attempt in attempts {
+            attempts_by_area
+                .entry(attempt.area_id.clone())
+                .or_default()
+                .push(attempt);
+        }
+        let mut findings_by_area: std::collections::HashMap<String, Vec<_>> =
+            std::collections::HashMap::new();
+        for finding in findings {
+            findings_by_area
+                .entry(finding.area_id.clone())
+                .or_default()
+                .push(finding);
+        }
+        let mut outputs_by_area: std::collections::HashMap<String, Vec<_>> =
+            std::collections::HashMap::new();
+        for output in outputs {
+            outputs_by_area
+                .entry(output.area_id.clone())
+                .or_default()
+                .push(output);
+        }
+        let mut detail_areas = Vec::with_capacity(areas.len());
+        for area_detail in areas {
+            let current_attempt_id = area_detail.current_attempt_id.clone();
+            let area = ReadinessCompositionAreaRow::from(area_detail);
+            let attempts = attempts_by_area
+                .remove(&area.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|attempt| ReadinessRunDetailAttempt {
+                    is_current: current_attempt_id.as_deref() == Some(attempt.id.as_str()),
+                    attempt,
+                })
+                .collect::<Vec<_>>();
+            if attempts.iter().filter(|attempt| attempt.is_current).count() != 1 {
+                return Err(Error::InvalidData(format!(
+                    "readiness area {} has an invalid current attempt relation",
+                    area.id
+                )));
+            }
+            detail_areas.push(ReadinessRunDetailArea {
+                accepted_findings: findings_by_area.remove(&area.id).unwrap_or_default(),
+                accepted_outputs: outputs_by_area.remove(&area.id).unwrap_or_default(),
+                area,
+                attempts,
+            });
+        }
+        Ok(Some(ReadinessRunDetail {
+            run,
+            areas: detail_areas,
+            area_scores,
+            project_score,
+            suggestions,
+            events,
+        }))
     }
     pub async fn materialize_kickoff(
         &self,
@@ -762,6 +880,11 @@ impl ReadinessRepository {
                 .map_err(|error| Error::InvalidData(error.to_string()))?;
             let area: ReadinessCompositionAreaRow = sqlx::query_as("INSERT INTO readiness_composition_areas (id,run_id,area_key,composition,path_scopes) VALUES ($1,$2,$3,$4,$5) RETURNING id,run_id,area_key,composition,path_scopes,frozen_at,status").bind(Uuid::now_v7().to_string()).bind(&run.id).bind(&identified.area_key).bind(&composition).bind(&scopes).fetch_one(&mut *tx).await?;
             let attempt: ReadinessAreaAttemptRow = sqlx::query_as("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,1,$4) RETURNING id,run_id,area_id,attempt_number,correlation_key,status,payload_digest,created_at,terminal_at").bind(Uuid::now_v7().to_string()).bind(&run.id).bind(&area.id).bind(Uuid::now_v7().to_string()).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE readiness_composition_areas SET current_attempt_id=$1 WHERE id=$2")
+                .bind(&attempt.id)
+                .bind(&area.id)
+                .execute(&mut *tx)
+                .await?;
             let task = create_readiness_area_analysis_task_in_transaction(
                 &mut tx,
                 ReadinessAreaAnalysisTask {
@@ -840,7 +963,34 @@ impl ReadinessRepository {
         i: CreateReadinessAreaAttempt,
     ) -> Result<ReadinessAreaAttemptRow> {
         self.db.ensure_initialized().await?;
-        sqlx::query_as("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,$4,$5) RETURNING id,run_id,area_id,attempt_number,correlation_key,status,payload_digest,created_at,terminal_at").bind(Uuid::now_v7().to_string()).bind(i.run_id).bind(i.area_id).bind(i.attempt_number).bind(i.correlation_key).fetch_one(self.db.pool()).await.map_err(Into::into)
+        let mut tx = self.db.pool().begin().await?;
+        let area_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM readiness_composition_areas WHERE id=$1 AND run_id=$2 FOR UPDATE",
+        )
+        .bind(&i.area_id)
+        .bind(&i.run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if area_id.is_none() {
+            return Err(Error::InvalidData(
+                "readiness area not found for attempt run".into(),
+            ));
+        }
+        let attempt: ReadinessAreaAttemptRow = sqlx::query_as("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,$4,$5) RETURNING id,run_id,area_id,attempt_number,correlation_key,status,payload_digest,created_at,terminal_at")
+            .bind(Uuid::now_v7().to_string())
+            .bind(&i.run_id)
+            .bind(&i.area_id)
+            .bind(i.attempt_number)
+            .bind(i.correlation_key)
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE readiness_composition_areas SET current_attempt_id=$1 WHERE id=$2")
+            .bind(&attempt.id)
+            .bind(&i.area_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(attempt)
     }
     /// Inserts all accepted output and its event in one transaction.
     pub async fn accept_result(
@@ -921,7 +1071,13 @@ impl ReadinessRepository {
             tx.commit().await?;
             return Ok(ReadinessCallbackOutcome::Ignored);
         }
-        let current: Option<String> = sqlx::query_scalar("SELECT id FROM readiness_area_attempts WHERE area_id=$1 ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE").bind(&area).fetch_optional(&mut *tx).await?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT current_attempt_id FROM readiness_composition_areas WHERE id=$1 FOR UPDATE",
+        )
+        .bind(&area)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
         if current.as_deref() != Some(callback.attempt_id.as_str()) {
             record_callback_event(
                 &mut tx,
@@ -1017,13 +1173,18 @@ impl ReadinessRepository {
             ));
         }
         let area: ReadinessCompositionAreaRow = sqlx::query_as("SELECT id,run_id,area_key,composition,path_scopes,frozen_at,status FROM readiness_composition_areas WHERE id=$1 AND run_id=$2 FOR UPDATE").bind(&input.area_id).bind(&run.id).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::InvalidData("readiness area not found".into()))?;
-        let previous: ReadinessAreaAttemptRow = sqlx::query_as("SELECT id,run_id,area_id,attempt_number,correlation_key,status,payload_digest,created_at,terminal_at FROM readiness_area_attempts WHERE area_id=$1 ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE").bind(&area.id).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::InvalidData("readiness area has no attempt".into()))?;
+        let previous: ReadinessAreaAttemptRow = sqlx::query_as("SELECT attempt.id,attempt.run_id,attempt.area_id,attempt.attempt_number,attempt.correlation_key,attempt.status,attempt.payload_digest,attempt.created_at,attempt.terminal_at FROM readiness_area_attempts attempt JOIN readiness_composition_areas area ON area.current_attempt_id=attempt.id WHERE area.id=$1 FOR UPDATE").bind(&area.id).fetch_optional(&mut *tx).await?.ok_or_else(|| Error::InvalidData("readiness area has no current attempt".into()))?;
         if !matches!(previous.status.as_str(), "failed" | "timed_out" | "invalid") {
             return Err(Error::InvalidTransition(
                 "only the current failed, timed-out, or invalid attempt may be retried".into(),
             ));
         }
         let attempt: ReadinessAreaAttemptRow = sqlx::query_as("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,$4,$5) RETURNING id,run_id,area_id,attempt_number,correlation_key,status,payload_digest,created_at,terminal_at").bind(Uuid::now_v7().to_string()).bind(&run.id).bind(&area.id).bind(previous.attempt_number + 1).bind(Uuid::now_v7().to_string()).fetch_one(&mut *tx).await?;
+        sqlx::query("UPDATE readiness_composition_areas SET current_attempt_id=$1 WHERE id=$2")
+            .bind(&attempt.id)
+            .bind(&area.id)
+            .execute(&mut *tx)
+            .await?;
         let task = create_readiness_area_analysis_task_in_transaction(
             &mut tx,
             ReadinessAreaAnalysisTask {
@@ -1105,7 +1266,7 @@ impl ReadinessRepository {
         let mut current = Vec::with_capacity(areas.len());
         for (area_id, area_status) in &areas {
             let attempt: Option<(String, String)> = sqlx::query_as(
-                "SELECT id,status FROM readiness_area_attempts WHERE area_id=$1 ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE",
+                "SELECT attempt.id,attempt.status FROM readiness_area_attempts attempt JOIN readiness_composition_areas area ON area.current_attempt_id=attempt.id WHERE area.id=$1 FOR UPDATE",
             ).bind(area_id).fetch_optional(&mut *tx).await?;
             let Some((attempt_id, attempt_status)) = attempt else {
                 return Err(Error::InvalidTransition(
@@ -1127,11 +1288,14 @@ impl ReadinessRepository {
             .bind(owner).bind(run_id).execute(&mut *tx).await?;
         let mut area_scores = Vec::with_capacity(current.len());
         let mut project_areas = Vec::with_capacity(current.len());
-        let has_errors = current.iter().any(|(_, _, status)| status != "succeeded");
+        let mut has_errors = current.iter().any(|(_, _, status)| status != "succeeded");
         for (area_id, attempt_id, _) in current {
             let findings: Vec<(String, String, f64)> = sqlx::query_as(
                 "SELECT status,severity,confidence FROM readiness_guardrail_findings WHERE attempt_id=$1 AND accepted=true ORDER BY guardrail_key",
             ).bind(&attempt_id).fetch_all(&mut *tx).await?;
+            has_errors |= findings
+                .iter()
+                .any(|(status, _, _)| status == "analysis_error");
             let (score, applicable_weight, covered_weight, status) =
                 readiness_area_score(&findings);
             let row: ReadinessAreaScoreRow = sqlx::query_as("INSERT INTO readiness_area_scores (run_id,area_id,score,applicable_weight,covered_weight,status) VALUES ($1,$2,$3,$4,$5,$6) RETURNING run_id,area_id,score,applicable_weight,covered_weight,status,created_at")

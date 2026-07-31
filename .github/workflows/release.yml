@@ -2,16 +2,13 @@ name: Release
 
 # Builds + publishes every OCI image djinn ships to ghcr.io/djinnos.
 # Replaces the split release-server / release-desktop / image-builder-
-# publish workflows. Seven images land in the registry per run:
+# publish workflows. The following images land in the registry per run:
 #
 #   djinn-server              — control plane, API + embedded UI on :3000
 #   djinn-image-builder       — BuildKit wrapper used by image-controller
 #   djinn-agent-runtime-base  — heavy base: rustup, sccache, mold, LSPs
 #   djinn-agent-runtime       — thin top: runtime-base + djinn-agent-worker
 #                               + djinn-cgroup-launcher
-#   djinn-postgres-wrapper    — Postgres service wrapper for strict verification
-#   djinn-redis-wrapper       — Redis service wrapper for strict verification
-#   djinn-rabbitmq-wrapper    — RabbitMQ service wrapper for strict verification
 #
 # Triggers:
 #   * tag push `v*`             — publishes SemVer tags (`:1.2.3`, `:1.2`, `:1`)
@@ -94,8 +91,36 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=djinn-image-builder
-          cache-to: type=gha,scope=djinn-image-builder,mode=max
+          # NO `type=gha` cache here (or on any build step in this workflow).
+          # It cannot work: GitHub scopes a cache entry to the ref that wrote
+          # it, and a run may read only its own ref or the default branch. This
+          # workflow triggers on TAGS, so every release wrote a cache that no
+          # later release could ever read.
+          #
+          # Measured 2026-07-30 — each tag's 44 blob entries were created and
+          # last-accessed entirely inside that tag's own run:
+          #
+          #   v0.7.25  run 15:45-16:11  created 15:45-15:48  last read 15:50
+          #   v0.7.26  run 18:20-18:46  created 18:21-18:22  last read 18:25
+          #   v0.7.27  run 19:36-20:02  created 19:37-19:39  last read 19:41
+          #
+          # v0.7.26's run never touched v0.7.25's entries. Cost of that
+          # write-only ballast: 0.92 GB per release, ~3 releases/day, against a
+          # 10 GB repo cap that was at 10.49 GB and evicting the `server-test`
+          # family every CI lane restores. That eviction is the reason to remove
+          # this, not the wasted bytes.
+          #
+          # Nothing is lost. Where a job builds the same image twice
+          # (`runtime-base` below), the second build reuses the first's layers
+          # from the buildx BUILDER's own local cache — the builder persists for
+          # the job's lifetime, so intra-run reuse never depended on an exported
+          # cache. Single-build jobs like this one got nothing from it at all.
+          #
+          # Real cross-release reuse needs a ref-independent backend
+          # (`type=registry,ref=...:buildcache` on GHCR, which this workflow
+          # already authenticates to). That is a release-SPEED change with its
+          # own export cost to measure on a production path, deliberately not
+          # bundled into a PR-lane latency change.
 
   buildkitd:
     name: djinn-buildkitd
@@ -132,8 +157,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=djinn-buildkitd
-          cache-to: type=gha,scope=djinn-buildkitd,mode=max
+          # No `type=gha` cache — see the image-builder job above for why it was
+          # provably write-only on a tag-triggered workflow.
 
   runtime-base:
     name: djinn-agent-runtime-base
@@ -169,8 +194,13 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: djinn-agent-runtime-base:validation
-          cache-from: type=gha,scope=djinn-agent-runtime-base
-          cache-to: type=gha,scope=djinn-agent-runtime-base,mode=max
+          # No `type=gha` cache — see the image-builder job for why it was
+          # provably write-only. This job builds runtime-base TWICE (here for
+          # validation, then again to publish below). That second build still
+          # reuses this one's layers: both steps drive the same
+          # docker/setup-buildx-action builder, which keeps its local cache for
+          # the job's lifetime. The exported cache was never what made the
+          # publish step fast.
       - name: Build representative generated Rust image
         uses: docker/build-push-action@v6
         with:
@@ -209,8 +239,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=djinn-agent-runtime-base
-          cache-to: type=gha,scope=djinn-agent-runtime-base,mode=max
+          # No `type=gha` cache. This build's inputs are byte-identical to the
+          # validation build above, so every layer is already in the shared
+          # builder's local cache and this step is a re-tag-and-push.
 
   # ── UI build (parallel with the worker cargo build) ───────────────────
   ui-dist:
@@ -448,83 +479,15 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-  # The wrapper build script owns both the build contexts and the manifest
-  # format. Keep CI on that path so its pushed-digest evidence cannot drift
-  # from the local release procedure.
-  wrapper-images:
-    name: catalog service wrappers
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Select wrapper release tag
-        id: tag
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-          elif [ -n "$INPUT_TAG" ]; then
-            tag="${INPUT_TAG#v}"
-          else
-            tag="sha-${GITHUB_SHA::7}"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Build and publish catalog service wrappers
-        env:
-          REGISTRY: ${{ env.REGISTRY }}/${{ env.OWNER }}
-          TAG: ${{ steps.tag.outputs.tag }}
-          MANIFEST: ${{ runner.temp }}/wrapper-image-manifest.json
-          PUSH: "1"
-        run: ./server/docker/build-wrapper-images.sh
-      - name: Verify pushed wrapper digests
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-          MANIFEST: ${{ runner.temp }}/wrapper-image-manifest.json
-        run: |
-          set -euo pipefail
-          while IFS=$'\t' read -r image digest; do
-            actual=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")
-            test "$actual" = "$digest" || {
-              echo "::error::$image:$TAG resolved to $actual, manifest records $digest"
-              exit 1
-            }
-          done < <(python3 - "$MANIFEST" <<'PY'
-          import json
-          import sys
-
-          for entry in json.load(open(sys.argv[1]))["entries"]:
-              print(f'{entry["wrapper_image"]}\t{entry["image_digest"]}')
-          PY
-          )
-      - name: Confirm wrapper build cleanup
-        if: always()
-        run: test -z "$(git status --porcelain -- server/docker)"
-      - name: Publish wrapper image manifest
-        uses: actions/upload-artifact@v4
-        with:
-          name: wrapper-image-manifest
-          path: ${{ runner.temp }}/wrapper-image-manifest.json
-          retention-days: 90
-          if-no-files-found: error
-
   # ── Changelog / GitHub Release (tag pushes only) ──────────────────────
   # Publishes a GitHub Release for the tag with notes auto-generated from the
-  # PRs merged since the previous tag. Gated on the server, runtime, and
-  # wrapper-image jobs so a published Release corresponds to every image and
-  # its deployable digest manifest.
+  # PRs merged since the previous tag. Gated on the server and runtime image
+  # jobs so a published Release corresponds to the retained release images.
   # Categories + exclusions come from `.github/release.yml`.
   release-notes:
     name: GitHub Release + changelog
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [server, runtime, wrapper-images]
+    needs: [server, runtime]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

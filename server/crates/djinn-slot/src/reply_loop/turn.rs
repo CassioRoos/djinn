@@ -528,6 +528,14 @@ pub struct ReplyLoopContext<'a> {
     /// the same instance to decide whether to defer or demote work that would
     /// otherwise apply to the pre-rotation transcript.
     pub compaction_cs: &'a CompactionCriticalSection,
+    /// Session budget policy for this reply loop.
+    ///
+    /// `None` — every production caller — resolves the policy from the process
+    /// environment via `SessionBudgetPolicy::from_env()`, so the
+    /// `DJINN_SESSION_BUDGET_*` operator contract is unchanged. Tests that need
+    /// a specific budget inject it here instead of mutating the process env,
+    /// which is shared by every concurrently running test.
+    pub session_budget: Option<SessionBudgetPolicy>,
 }
 
 /// A deterministic compaction seam for downstream reply-loop fixtures. The
@@ -636,6 +644,7 @@ pub async fn run_reply_loop(
         active_mcp_server_names,
         max_turns_override,
         compaction_cs,
+        session_budget: session_budget_override,
     } = ctx;
     let tool_dispatcher = match slot_ctx.tool_dispatcher.as_ref() {
         Some(d) => d.as_ref(),
@@ -744,13 +753,15 @@ pub async fn run_reply_loop(
         let mut corrected_tool_failure_signatures: HashSet<ToolCallSignature> = HashSet::new();
         let mut last_assistant_text = String::new();
         let mut turns: u32 = 0;
-        let session_budget = SessionBudgetPolicy::from_env()
-            .unwrap_or_else(|err| {
-                tracing::warn!(
-                    error = %err,
-                    "ReplyLoop: invalid session budget configuration; using defaults"
-                );
-                SessionBudgetPolicy::default()
+        let session_budget = session_budget_override
+            .unwrap_or_else(|| {
+                SessionBudgetPolicy::from_env().unwrap_or_else(|err| {
+                    tracing::warn!(
+                        error = %err,
+                        "ReplyLoop: invalid session budget configuration; using defaults"
+                    );
+                    SessionBudgetPolicy::default()
+                })
             })
             .resolve(role_name, model_id, context_window, max_turns_override);
         let max_turns = session_budget.effective_max_turns;
@@ -1014,10 +1025,16 @@ pub async fn run_reply_loop(
                 otel_session: otel_session.as_ref(),
                 phase_tracker: Some(&phase_tracker),
                 cancel,
+                turn_inline_budget: None,
             };
             let mut stream_state = match consume_provider_stream(StreamLoopContext {
                 provider,
                 stream,
+                // Exact inputs behind `stream`, so a transient mid-stream
+                // provider failure can re-issue the identical request.
+                request_conversation: request_conversation.as_ref(),
+                request_tools: tools,
+                request_tool_choice: tool_choice,
                 tool_metadata: &tool_metadata,
                 dispatch: &dispatch_ctx,
                 phase_tracker: &phase_tracker,
@@ -2595,11 +2612,15 @@ mod tests {
             otel_session: None,
             phase_tracker: None,
             cancel: &cancel,
+            turn_inline_budget: None,
         };
 
         let state = consume_provider_stream(StreamLoopContext {
             provider: &provider,
             stream,
+            request_conversation: &conversation,
+            request_tools: &[],
+            request_tool_choice: None,
             tool_metadata: &tool_metadata,
             dispatch: &dispatch_ctx,
             phase_tracker: &phase_tracker,
@@ -2695,6 +2716,7 @@ mod tests {
             otel_session: None,
             phase_tracker: None,
             cancel: &cancel,
+            turn_inline_budget: None,
         };
         let activity_ts = Arc::new(AtomicU64::new(0));
         let last_rpc_touch = Arc::new(AtomicU64::new(0));
@@ -2706,9 +2728,13 @@ mod tests {
         let mut total_cache_write = 0;
         let mut total_reasoning_out = 0;
 
+        let restart_conversation = Conversation::new();
         let mut state = consume_provider_stream(StreamLoopContext {
             provider: &provider,
             stream,
+            request_conversation: &restart_conversation,
+            request_tools: &[],
+            request_tool_choice: None,
             tool_metadata: &tool_metadata,
             dispatch: &dispatch_ctx,
             phase_tracker: &phase_tracker,

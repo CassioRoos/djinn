@@ -1,10 +1,12 @@
 use crate::finalize_types::{AcVerdict, SubmitDecision, SubmitGrooming, SubmitReview, SubmitWork};
 use crate::host::SlotContext;
-use djinn_db::TaskRepository;
+use djinn_control_plane::tools::evidence_plan::EvidencePlanIdentity;
+use djinn_control_plane::tools::refinement_helpers::complete_linked_refinement_evidence_v1;
 use djinn_db::repositories::task_rejected_submission_integrity::{
     RecordTaskRejectedSubmissionParams, TaskRejectedSubmissionIntegrityRepository,
 };
 use djinn_db::repositories::task_run::TaskRunRepository;
+use djinn_db::{EvidenceRepository, ProposalRepository, TaskRepository};
 
 /// Process the structured finalize tool payload captured by the reply loop (ADR-036).
 ///
@@ -21,21 +23,31 @@ pub async fn process_finalize_payload(
     payload: &Option<serde_json::Value>,
     finalize_tool_name: &str,
     task_id: &str,
+    authenticated_session_id: &str,
     app_state: &SlotContext,
 ) {
-    let _ = process_finalize_payload_with_outcome(payload, finalize_tool_name, task_id, app_state)
-        .await;
+    let _ = process_finalize_payload_with_outcome(
+        payload,
+        finalize_tool_name,
+        task_id,
+        authenticated_session_id,
+        app_state,
+    )
+    .await;
 }
 
 pub async fn process_finalize_payload_with_outcome(
     payload: &Option<serde_json::Value>,
     finalize_tool_name: &str,
     task_id: &str,
+    authenticated_session_id: &str,
     app_state: &SlotContext,
 ) -> bool {
     let Some(payload) = payload else { return true };
     match finalize_tool_name {
-        "submit_work" => handle_submit_work(payload, task_id, app_state).await,
+        "submit_work" => {
+            handle_submit_work(payload, task_id, authenticated_session_id, app_state).await
+        }
         "submit_review" => {
             handle_submit_review(payload, task_id, app_state).await;
             true
@@ -97,11 +109,13 @@ pub async fn handle_budget_park(
 }
 
 /// Log structured work-submission activity for a worker session.
-pub(crate) async fn handle_submit_work(
+pub async fn handle_submit_work(
     payload: &serde_json::Value,
     task_id: &str,
+    authenticated_session_id: &str,
     app_state: &SlotContext,
 ) -> bool {
+    // This boundary receives task/session identity separately from agent JSON.
     let work = match serde_json::from_value::<SubmitWork>(payload.clone()) {
         Ok(w) => w,
         Err(e) => {
@@ -113,6 +127,50 @@ pub(crate) async fn handle_submit_work(
             return false;
         }
     };
+    let proposals = ProposalRepository::new(app_state.db.clone(), app_state.event_bus.clone());
+    let linked = match proposals.find_by_linked_spike(task_id).await {
+        Ok(linked) => linked,
+        Err(error) => {
+            tracing::warn!(task_id = %task_id, error = %error, "finalize_handlers: failed linked-spike lookup");
+            return false;
+        }
+    };
+    match (linked, work.evidence_completion) {
+        (Some(proposal), Some(completion)) => {
+            let evidence = EvidenceRepository::new(app_state.db.clone());
+            let plan = match evidence
+                .hydrate_by_identity(task_id, authenticated_session_id)
+                .await
+            {
+                Ok(Some(hydration)) => hydration.plan,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(task_id = %task_id, error = %error, "finalize_handlers: failed frozen-plan lookup");
+                    return false;
+                }
+            };
+            let identity = EvidencePlanIdentity {
+                spike_task_id: task_id.to_owned(),
+                session_id: authenticated_session_id.to_owned(),
+                captured_commit_sha: plan.captured_commit_sha,
+                worktree_fingerprint: plan.worktree_fingerprint,
+            };
+            if let Err(error) = complete_linked_refinement_evidence_v1(
+                &proposals,
+                &proposal.id,
+                task_id,
+                &identity,
+                completion,
+            )
+            .await
+            {
+                tracing::warn!(task_id = %task_id, error = %error, "finalize_handlers: structured evidence hand-off failed");
+                return false;
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
     let activity_payload = serde_json::json!({
         "commit_title": work.commit_title,
         "summary": work.summary,

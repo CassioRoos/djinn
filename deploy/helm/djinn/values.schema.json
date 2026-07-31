@@ -29,13 +29,15 @@
         "maxIdleHours": { "type": "integer", "minimum": 0 }
       }
     },
-    "buildAdmission": {
+    "kueue": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "maxBuildTaskRuns"],
+      "required": ["enabled", "buildPods", "armed", "namespaceLabelledExternally"],
       "properties": {
-        "mode": { "type": "string", "enum": ["off", "observe", "enforce"] },
-        "maxBuildTaskRuns": { "type": "integer", "minimum": 1, "maximum": 64 }
+        "enabled": { "type": "boolean" },
+        "buildPods": { "type": "integer", "minimum": 1 },
+        "armed": { "type": "boolean" },
+        "namespaceLabelledExternally": { "type": "boolean" }
       }
     },
     "logCollector": {
@@ -118,6 +120,7 @@
       }
     }
   },
+  "required": ["kueue"],
   "allOf": [
     {"if":{"properties":{"monitoring":{"properties":{"enabled":{"const":true}},"required":["enabled"]}}},"then":{"properties":{"monitoring":{"properties":{"alertmanager":{"properties":{"webhookSecret":{"properties":{"name":{"minLength":1}},"required":["name","key"]}},"required":["webhookSecret"]}},"required":["alertmanager"]}}}},
     {
@@ -145,54 +148,6 @@
               }
             },
             "required": ["runtimeClass"]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "buildAdmission": {
-            "properties": { "mode": { "const": "enforce" } },
-            "required": ["mode"]
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "server": {
-            "properties": {
-              "replicas": { "const": 1 },
-              "strategy": {
-                "anyOf": [
-                  { "properties": { "type": { "const": "Recreate" } } },
-                  {
-                    "properties": {
-                      "type": { "const": "RollingUpdate" },
-                      "rollingUpdate": {
-                        "properties": {
-                          "maxSurge": {
-                            "anyOf": [
-                              { "type": "integer", "minimum": 0, "maximum": 0 },
-                              { "type": "string", "enum": ["0"] }
-                            ]
-                          },
-                          "maxUnavailable": {
-                            "anyOf": [
-                              { "type": "integer", "minimum": 1, "maximum": 1 },
-                              { "type": "string", "enum": ["1"] }
-                            ]
-                          }
-                        },
-                        "required": ["maxSurge", "maxUnavailable"]
-                      }
-                    },
-                    "required": ["type", "rollingUpdate"]
-                  }
-                ]
-              }
-            },
-            "required": ["replicas", "strategy"]
           }
         }
       }

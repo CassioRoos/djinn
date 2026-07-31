@@ -288,6 +288,24 @@ impl CoordinatorActor {
                 }
             };
 
+            // ── Anchor the idle clock to pod-Running ────────────────────────
+            // The slot pool seeds the host ActivityTracker at slot RESERVATION,
+            // before `runtime.prepare` has created the task-run Job. Everything
+            // between that seed and the pod actually running — scheduling on
+            // CPU/memory requests, a DiskPressure taint, an image pull, in-pod
+            // stage init — is infrastructure latency, not an idle agent, yet it
+            // lands in `idle_seconds` verbatim. Left unanchored it silently eats
+            // the 30-minute budget and, past it, terminalizes the attempt
+            // `TimedOut`, feeds the model breaker, and (on the second strike)
+            // tells the Planner to rescope a task whose only problem was that
+            // the cluster was full.
+            //
+            // `sessions.started_at` is the pod-Running witness: that row is
+            // written by the worker from INSIDE the pod (supervisor stage
+            // `session_create`), so it cannot exist before the pod ran. An agent
+            // cannot have been idle longer than its own session has existed.
+            let idle = anchor_idle_to_pod_running(idle, parse_iso_elapsed(&session.started_at));
+
             // Pick the idle clock and threshold. A session with a live
             // ActivityTracker signal falls under the role's full idle budget —
             // covering long quiet stretches (a multi-minute build, a long
@@ -465,27 +483,31 @@ impl CoordinatorActor {
                     },
                     reason
                 );
-                self.route_loop_guard_planner_intervention(
-                    task_id,
-                    "coordinator",
-                    &intervention_reason,
-                )
+                poll_stack::boxed(|| {
+                    self.route_loop_guard_planner_intervention(
+                        task_id,
+                        "coordinator",
+                        &intervention_reason,
+                    )
+                })
                 .await;
 
                 // Terminalize the matching attempt as a loop-guard trip: a
                 // token/turn ceiling kill is a runaway guard, routed through the
                 // loop-guard planner intervention rather than a stall/timeout.
-                self.terminalize_recovery_attempt(
-                    task_id,
-                    &session.agent_type,
-                    TaskAttemptOutcome::LoopGuardTripped,
-                    "session_recovery_ceiling",
-                    Some(&session.id),
-                    session.task_run_id.as_deref(),
-                    Some("dead"),
-                    Some("ceiling_kill"),
-                    Some(&reason),
-                )
+                poll_stack::boxed(|| {
+                    self.terminalize_recovery_attempt(
+                        task_id,
+                        &session.agent_type,
+                        TaskAttemptOutcome::LoopGuardTripped,
+                        "session_recovery_ceiling",
+                        Some(&session.id),
+                        session.task_run_id.as_deref(),
+                        Some("dead"),
+                        Some("ceiling_kill"),
+                        Some(&reason),
+                    )
+                })
                 .await;
 
                 tracing::warn!(
@@ -616,17 +638,19 @@ impl CoordinatorActor {
                     // Terminalize the matching attempt as a timeout: a
                     // no-progress controlled exit reclaims a session that stopped
                     // making durable progress (a stall variant).
-                    self.terminalize_recovery_attempt(
-                        task_id,
-                        &session.agent_type,
-                        TaskAttemptOutcome::TimedOut,
-                        "session_recovery_no_progress",
-                        Some(&session.id),
-                        session.task_run_id.as_deref(),
-                        Some("dead"),
-                        Some("no_progress"),
-                        None,
-                    )
+                    poll_stack::boxed(|| {
+                        self.terminalize_recovery_attempt(
+                            task_id,
+                            &session.agent_type,
+                            TaskAttemptOutcome::TimedOut,
+                            "session_recovery_no_progress",
+                            Some(&session.id),
+                            session.task_run_id.as_deref(),
+                            Some("dead"),
+                            Some("no_progress"),
+                            None,
+                        )
+                    })
                     .await;
 
                     tracing::warn!(
@@ -697,7 +721,7 @@ impl CoordinatorActor {
             // Classification runs unconditionally so the result is available
             // for dead_reclaimed / kill_noop evidence persistence after the
             // kill, regardless of whether slow-extension is enabled.
-            let classification = self.classify_task_liveness(task_id).await;
+            let classification = poll_stack::boxed(|| self.classify_task_liveness(task_id)).await;
             let slow_ext = &self.worker_lifecycle_config.slow_extension;
             if slow_ext.enabled
                 && let Some(ref result) = classification
@@ -1027,17 +1051,19 @@ impl CoordinatorActor {
                 djinn_telemetry::reasoning_kill::OUTCOME_KILLED,
             );
 
-            self.terminalize_recovery_attempt(
-                task_id,
-                &session.agent_type,
-                TaskAttemptOutcome::TimedOut,
-                "session_recovery_stall",
-                Some(&session.id),
-                session.task_run_id.as_deref(),
-                stall_verdict,
-                Some(stall_failure_class),
-                Some(reason),
-            )
+            poll_stack::boxed(|| {
+                self.terminalize_recovery_attempt(
+                    task_id,
+                    &session.agent_type,
+                    TaskAttemptOutcome::TimedOut,
+                    "session_recovery_stall",
+                    Some(&session.id),
+                    session.task_run_id.as_deref(),
+                    stall_verdict,
+                    Some(stall_failure_class),
+                    Some(reason),
+                )
+            })
             .await;
 
             // ── Zero-output wall-clock observation ────────────────────
@@ -1122,11 +1148,13 @@ impl CoordinatorActor {
                 // Clear the streak so a post-intervention run starts fresh (and a
                 // re-armed intervention is not double-counted).
                 self.stall_cancel_streak.remove(task_id);
-                self.route_loop_guard_planner_intervention(
-                    task_id,
-                    "coordinator",
-                    &intervention_reason,
-                )
+                poll_stack::boxed(|| {
+                    self.route_loop_guard_planner_intervention(
+                        task_id,
+                        "coordinator",
+                        &intervention_reason,
+                    )
+                })
                 .await;
             }
         }
@@ -1279,7 +1307,7 @@ impl CoordinatorActor {
             // `Verdict::Live` for terminal tasks (the verdict is moot;
             // only the outcome matters). Without this ordering the `Live`
             // arm fires and the KillNoop handling is unreachable.
-            let classification = self.classify_task_liveness(task_id).await;
+            let classification = poll_stack::boxed(|| self.classify_task_liveness(task_id)).await;
             if let Some(ref result) = classification {
                 // Terminal task race: task is already terminal.
                 // classify_task_liveness already persisted the KillNoop
@@ -1327,11 +1355,13 @@ impl CoordinatorActor {
                         );
                     }
                     // Teardown any leaked K8s Job for this task-run.
-                    self.teardown_zombie_taskrun_job(
-                        task_id,
-                        &session.id,
-                        session.task_run_id.as_deref(),
-                    )
+                    poll_stack::boxed(|| {
+                        self.teardown_zombie_taskrun_job(
+                            task_id,
+                            &session.id,
+                            session.task_run_id.as_deref(),
+                        )
+                    })
                     .await;
                     self.stall_killed.remove(&session.id);
                     continue;
@@ -1471,8 +1501,14 @@ impl CoordinatorActor {
 
             // Forcibly reclaim the (likely leaked) slot so the reopened task is
             // not rejected with `SessionAlreadyActive` on redispatch.
-            self.teardown_zombie_taskrun_job(task_id, &session.id, session.task_run_id.as_deref())
-                .await;
+            poll_stack::boxed(|| {
+                self.teardown_zombie_taskrun_job(
+                    task_id,
+                    &session.id,
+                    session.task_run_id.as_deref(),
+                )
+            })
+            .await;
             let evict_task_id = task_id.to_owned();
             let evict_session_id = session.id.clone();
             let evict_span = tracing::info_span!(
@@ -1550,17 +1586,19 @@ impl CoordinatorActor {
                 .as_ref()
                 .map(|c| c.verdict.as_str())
                 .unwrap_or("dead");
-            self.terminalize_recovery_attempt(
-                task_id,
-                &session.agent_type,
-                zombie_outcome,
-                "session_recovery_zombie_reap",
-                Some(&session.id),
-                session.task_run_id.as_deref(),
-                Some(zombie_verdict),
-                Some(zombie_failure_class),
-                None,
-            )
+            poll_stack::boxed(|| {
+                self.terminalize_recovery_attempt(
+                    task_id,
+                    &session.agent_type,
+                    zombie_outcome,
+                    "session_recovery_zombie_reap",
+                    Some(&session.id),
+                    session.task_run_id.as_deref(),
+                    Some(zombie_verdict),
+                    Some(zombie_failure_class),
+                    None,
+                )
+            })
             .await;
 
             djinn_telemetry::zombie::increment_reap(djinn_telemetry::zombie::KIND_STALL);
@@ -1822,7 +1860,8 @@ impl CoordinatorActor {
                     // (verified by has_session and background-work checks
                     // above), so the classifier will normally return Dead.
                     // If the task is already terminal, record KillNoop.
-                    let classification = self.classify_task_liveness(&task.id).await;
+                    let classification =
+                        poll_stack::boxed(|| self.classify_task_liveness(&task.id)).await;
                     if let Some(ref result) = classification {
                         if result.outcome == Some(LivenessOutcome::KillNoop) {
                             let liveness_repo = LivenessRepository::new(self.db.clone());
@@ -1879,17 +1918,19 @@ impl CoordinatorActor {
                                 .as_ref()
                                 .map(|c| c.verdict.as_str())
                                 .unwrap_or("dead");
-                            self.terminalize_recovery_attempt(
-                                &task.id,
-                                &running_session.agent_type,
-                                TaskAttemptOutcome::Crashed,
-                                "session_recovery_stale_ready_state",
-                                Some(&running_session.id),
-                                running_session.task_run_id.as_deref(),
-                                Some(orphan_verdict),
-                                Some("stale_ready_state_orphan"),
-                                None,
-                            )
+                            poll_stack::boxed(|| {
+                                self.terminalize_recovery_attempt(
+                                    &task.id,
+                                    &running_session.agent_type,
+                                    TaskAttemptOutcome::Crashed,
+                                    "session_recovery_stale_ready_state",
+                                    Some(&running_session.id),
+                                    running_session.task_run_id.as_deref(),
+                                    Some(orphan_verdict),
+                                    Some("stale_ready_state_orphan"),
+                                    None,
+                                )
+                            })
                             .await;
                             affected += 1;
                         }
@@ -1943,7 +1984,8 @@ impl CoordinatorActor {
                 // and no background work. Consult the classifier to confirm
                 // this is a dead-orphan reclaim, and to detect concurrent
                 // terminal transitions.
-                let classification = self.classify_task_liveness(&task.id).await;
+                let classification =
+                    poll_stack::boxed(|| self.classify_task_liveness(&task.id)).await;
                 if let Some(ref result) = classification {
                     if result.outcome == Some(LivenessOutcome::KillNoop) {
                         let liveness_repo = LivenessRepository::new(self.db.clone());
@@ -2182,7 +2224,7 @@ impl CoordinatorActor {
                     "",
                     djinn_telemetry::preservation::TRIGGER_TERMINAL_FAIL,
                 );
-                self.log_preservation_result(&result).await;
+                poll_stack::boxed(|| self.log_preservation_result(&result)).await;
                 djinn_telemetry::preservation::increment_attempt(
                     djinn_telemetry::preservation::OUTCOME_RUNTIME_UNAVAILABLE,
                     djinn_telemetry::preservation::TRIGGER_TERMINAL_FAIL,
@@ -2215,7 +2257,7 @@ impl CoordinatorActor {
                 );
             }
         }
-        self.cleanup_pr_and_branch_on_close(&latest, CloseKind::NonMerge)
+        poll_stack::boxed(|| self.cleanup_pr_and_branch_on_close(&latest, CloseKind::NonMerge))
             .await;
         true
     }
@@ -2252,7 +2294,7 @@ impl CoordinatorActor {
         // coordinator) — record an explicit "runtime unavailable" result.
         if self.runtime_ops.is_none() {
             let result = PreservationGateResult::runtime_unavailable(task_id, session_id, trigger);
-            self.log_preservation_result(&result).await;
+            poll_stack::boxed(|| self.log_preservation_result(&result)).await;
             djinn_telemetry::preservation::increment_attempt(
                 djinn_telemetry::preservation::OUTCOME_RUNTIME_UNAVAILABLE,
                 trigger,
@@ -2264,7 +2306,7 @@ impl CoordinatorActor {
         let Some(run_id) = task_run_id else {
             let result =
                 PreservationGateResult::unavailable_worker(task_id, session_id, None, trigger);
-            self.log_preservation_result(&result).await;
+            poll_stack::boxed(|| self.log_preservation_result(&result)).await;
             djinn_telemetry::preservation::increment_attempt(
                 djinn_telemetry::preservation::OUTCOME_UNAVAILABLE_WORKER,
                 trigger,
@@ -2278,7 +2320,7 @@ impl CoordinatorActor {
         } else {
             // No connection registry — treat as runtime unavailable.
             let result = PreservationGateResult::runtime_unavailable(task_id, session_id, trigger);
-            self.log_preservation_result(&result).await;
+            poll_stack::boxed(|| self.log_preservation_result(&result)).await;
             djinn_telemetry::preservation::increment_attempt(
                 djinn_telemetry::preservation::OUTCOME_RUNTIME_UNAVAILABLE,
                 trigger,
@@ -2293,7 +2335,7 @@ impl CoordinatorActor {
                 Some(run_id),
                 trigger,
             );
-            self.log_preservation_result(&result).await;
+            poll_stack::boxed(|| self.log_preservation_result(&result)).await;
             djinn_telemetry::preservation::increment_attempt(
                 djinn_telemetry::preservation::OUTCOME_UNAVAILABLE_WORKER,
                 trigger,
@@ -2328,7 +2370,7 @@ impl CoordinatorActor {
             None, // commit_sha — filled by worker RPC when wired
             None, // ref_name — filled by worker RPC when wired
         );
-        self.log_preservation_result(&result).await;
+        poll_stack::boxed(|| self.log_preservation_result(&result)).await;
         djinn_telemetry::preservation::increment_attempt(
             djinn_telemetry::preservation::OUTCOME_SUCCEEDED,
             trigger,
@@ -2619,6 +2661,23 @@ impl CoordinatorActor {
         // Use Running to represent the state when the pod exited — this
         // is what triggers the protocol-violation classifier path.
         evidence.db_session_status = Some(DbSessionStatus::Running);
+        // ── Recover the signal the status fold discards ─────────────────
+        // `session_status` has three values and the fold above collapses them
+        // onto two pod phases plus a sentinel exit code. Everything about WHY
+        // the run failed is lost there, so a worker whose provider returned
+        // `server_is_overloaded` arrives indistinguishable from a worker that
+        // segfaulted: both are `(Failed, 1)`.
+        //
+        // The reason is not actually unavailable — the slot supervisor-runner
+        // already classified the task-run report and stashed the typed class on
+        // the health tracker's per-task side-channel before the session was
+        // finalized. Peek (never take) that signal: the dispatch-reappearance
+        // path owns it and consumes it for its own cooldown/streak decision, and
+        // stealing it here would silently disable A3/A6 backoff.
+        evidence.transient_provider_fault = self
+            .health
+            .peek_task_provider_failure(task_id)
+            .is_some_and(|signal| signal.transient);
 
         // ── 3. Classify ────────────────────────────────────────────────
         let result = super::liveness::classify(&evidence);
@@ -2722,31 +2781,50 @@ impl CoordinatorActor {
         if matches!(session_status, "failed" | "interrupted")
             && result.outcome != Some(LivenessOutcome::KillNoop)
         {
-            let (attempt_outcome, failure_class, summary) = if session_status == "interrupted" {
-                (
-                    TaskAttemptOutcome::Interrupted,
-                    "environmental_interrupt",
-                    "session interrupted by infrastructure (deploy/rollout/pod-eviction/reap) \
+            let (attempt_outcome, failure_class, summary) =
+                if result.reason == Some(super::liveness::LivenessReason::TransientProviderFault) {
+                    // The run died on the PROVIDER, not on itself. That is the same
+                    // shape of non-event as an infra kill: the task was never
+                    // actually attempted end-to-end, so it earns the environmental
+                    // treatment — terminalize so nothing wedges the respawn guard,
+                    // but contribute no dispatch-failure streak, no quality strike,
+                    // and no reopen_class penalty. Charging it as a `Crashed`
+                    // attempt is what walked task `nr41` toward its force-close on
+                    // 2026-07-29 for a three-second OpenAI outage.
+                    (
+                        TaskAttemptOutcome::Interrupted,
+                        "transient_provider_fault",
+                        "session ended on a transient upstream provider fault (5xx / overload / \
+                     mid-flight stream death) while task nonterminal — environmental \
+                     non-attempt, retry when the provider recovers",
+                    )
+                } else if session_status == "interrupted" {
+                    (
+                        TaskAttemptOutcome::Interrupted,
+                        "environmental_interrupt",
+                        "session interrupted by infrastructure (deploy/rollout/pod-eviction/reap) \
                      while task nonterminal — environmental non-attempt, no dispatch penalty",
+                    )
+                } else {
+                    (
+                        TaskAttemptOutcome::Crashed,
+                        "session_exit_nonterminal",
+                        "session exited failed while task nonterminal",
+                    )
+                };
+            poll_stack::boxed(|| {
+                self.terminalize_recovery_attempt(
+                    task_id,
+                    role,
+                    attempt_outcome,
+                    "session_exit_liveness",
+                    Some(session_id),
+                    task_run_id,
+                    Some(result.verdict.as_str()),
+                    Some(failure_class),
+                    Some(summary),
                 )
-            } else {
-                (
-                    TaskAttemptOutcome::Crashed,
-                    "session_exit_nonterminal",
-                    "session exited failed while task nonterminal",
-                )
-            };
-            self.terminalize_recovery_attempt(
-                task_id,
-                role,
-                attempt_outcome,
-                "session_exit_liveness",
-                Some(session_id),
-                task_run_id,
-                Some(result.verdict.as_str()),
-                Some(failure_class),
-                Some(summary),
-            )
+            })
             .await;
         }
 
@@ -2812,12 +2890,27 @@ impl CoordinatorActor {
 ///
 /// This is a standalone pure helper (no `&self`) so it can be unit-tested
 /// without constructing a full [`CoordinatorActor`].
-fn build_liveness_evidence(
+pub(crate) fn build_liveness_evidence(
     pool_info: Option<&RunningTaskInfo>,
     db_state: &CurrentLivenessState,
 ) -> LivenessEvidence {
     // ── Pod phase ─────────────────────────────────────────────────────
+    // Pool membership alone is NOT pod-Running: a reserved slot exists from the
+    // moment the coordinator hands the task to the pool, which is before
+    // `runtime.prepare` creates the Job. Reporting `Running` there made the
+    // classifier's `Pending` handling unreachable and fed it a phase it could
+    // never contradict. Derive the phase from two independent witnesses that a
+    // Pod actually started:
+    //   * `worker_activity_observed` — the worker completed its startup
+    //     handshake and bridged a real `touch_activity` (or the in-process
+    //     reply loop registered), and
+    //   * an in-pod `sessions` row (`active_session_id`), which the worker
+    //     writes from inside the Pod.
+    // With neither, the Pod is still being scheduled/pulled — `Pending`.
     let pod_phase = match pool_info {
+        Some(info) if !info.worker_activity_observed && db_state.active_session_id.is_none() => {
+            PodPhase::Pending
+        }
         Some(_) => PodPhase::Running,
         None => PodPhase::Absent,
     };
@@ -2909,6 +3002,15 @@ fn build_liveness_evidence(
     // extension quantum and breaking the "past-lease → kill now" contract.
     let extension_budget_exhausted = claim_ttl_remaining.map(|t| t.is_zero()).unwrap_or(false);
 
+    // ── Handoff evidence ─────────────────────────────────────────────
+    // The task's last recorded transition moved it OUT of a session-held
+    // status, so a live session put it where it is now. See
+    // `LivenessEvidence::handed_off_from_session_held_status`.
+    let handed_off_from_session_held_status = db_state
+        .last_transition_from_status
+        .as_deref()
+        .is_some_and(super::liveness::is_session_held_status);
+
     LivenessEvidence {
         pod_phase: Some(pod_phase),
         activity,
@@ -2918,6 +3020,8 @@ fn build_liveness_evidence(
         extension_budget_exhausted,
         hard_runtime_deadline_exceeded,
         exit_code: None,
+        handed_off_from_session_held_status,
+        transient_provider_fault: false,
     }
 }
 
@@ -3024,6 +3128,40 @@ fn resolve_stall_clock(
     }
 }
 
+/// Clamp a pool-reported idle measurement to the age of the session it belongs
+/// to, so time the pod spent NOT running is never counted as agent idle time.
+///
+/// WHY THIS EXISTS: `SlotPool::dispatch` seeds the host `ActivityTracker` the
+/// instant a slot is reserved — before `runtime.prepare` creates the task-run
+/// Job. Until the worker's first `touch_activity` bridges back, `idle_seconds`
+/// is simply "seconds since reservation", which includes every second the Pod
+/// spent `Pending` (unschedulable on its CPU/memory request, held off by a
+/// DiskPressure taint, pulling its image) plus in-pod stage init. The idle-stall
+/// watchdog consumed that number verbatim, so a slow-to-schedule Pod arrived at
+/// its first sweep already past `STALL_TIMEOUT_SECS` and was killed as an
+/// `idle_stall` — blaming the TASK for cluster capacity.
+///
+/// `session_age_secs` comes from `sessions.started_at`, which the worker writes
+/// from INSIDE the Pod (supervisor stage `session_create`). Its existence is
+/// therefore proof the Pod reached `Running`, and its age is an upper bound on
+/// how long the agent could possibly have been idle. Taking the minimum keeps
+/// real stall detection intact — a genuinely hung agent in a Running Pod has a
+/// session that keeps ageing, so it still crosses the threshold on schedule —
+/// while making pre-Running time uncountable.
+///
+/// `None` (unparseable `started_at`) leaves the measurement untouched: absence
+/// of the witness is not evidence, and the caller already logs the parse
+/// failure on the fallback path.
+pub(crate) fn anchor_idle_to_pod_running(
+    measured_idle_secs: u64,
+    session_age_secs: Option<u64>,
+) -> u64 {
+    match session_age_secs {
+        Some(age) => measured_idle_secs.min(age),
+        None => measured_idle_secs,
+    }
+}
+
 fn session_predates_task_status(session_started_at: &str, task_updated_at: &str) -> Option<bool> {
     let session_elapsed = parse_iso_elapsed(session_started_at)?;
     let task_updated_elapsed = parse_iso_elapsed(task_updated_at)?;
@@ -3071,6 +3209,8 @@ mod liveness_foundation_tests {
             session_started_at: Some(ts.clone()),
             task_run_started_at: Some(ts),
             task_run_ended_at: None,
+
+            last_transition_from_status: None,
         }
     }
 
@@ -3084,6 +3224,7 @@ mod liveness_foundation_tests {
             duration_seconds: 60,
             idle_seconds: 5,
             activity_tracked: true,
+            worker_activity_observed: true,
             project_id: Some("proj-1".to_owned()),
             token_count: 1000,
             turn_count: 5,
@@ -3209,6 +3350,9 @@ mod liveness_foundation_tests {
             extension_budget_exhausted: false,
             hard_runtime_deadline_exceeded: false,
             exit_code: Some(0),
+
+            handed_off_from_session_held_status: false,
+            transient_provider_fault: false,
         };
 
         let result = super::super::liveness::classify(&evidence);
@@ -3238,6 +3382,9 @@ mod liveness_foundation_tests {
             extension_budget_exhausted: false,
             hard_runtime_deadline_exceeded: false,
             exit_code: Some(137),
+
+            handed_off_from_session_held_status: false,
+            transient_provider_fault: false,
         };
 
         let result = super::super::liveness::classify(&evidence);
@@ -3375,6 +3522,8 @@ mod liveness_foundation_tests {
             session_started_at: None,
             task_run_started_at: None,
             task_run_ended_at: None,
+
+            last_transition_from_status: None,
         };
 
         let evidence = build_liveness_evidence(None, &db);
@@ -3433,6 +3582,9 @@ mod liveness_foundation_tests {
             extension_budget_exhausted: true,
             hard_runtime_deadline_exceeded: false,
             exit_code: None,
+
+            handed_off_from_session_held_status: false,
+            transient_provider_fault: false,
         };
 
         let result = super::super::liveness::classify(&evidence);
@@ -3676,6 +3828,8 @@ mod session_exit_protocol_violation_tests {
             session_started_at: Some(ts.clone()),
             task_run_started_at: Some(ts),
             task_run_ended_at: None,
+
+            last_transition_from_status: None,
         }
     }
 
@@ -3701,6 +3855,8 @@ mod session_exit_protocol_violation_tests {
             session_started_at: Some(ts.clone()),
             task_run_started_at: Some(ts),
             task_run_ended_at: None,
+
+            last_transition_from_status: None,
         }
     }
 
@@ -4039,6 +4195,8 @@ mod restart_amnesia_tests {
             session_started_at: Some(iso(now - TimeDuration::seconds(session_age_secs))),
             task_run_started_at: Some(iso(now - TimeDuration::seconds(task_run_age_secs))),
             task_run_ended_at: None,
+
+            last_transition_from_status: None,
         }
     }
 

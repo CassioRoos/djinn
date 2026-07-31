@@ -11,9 +11,10 @@ use djinn_core::models::TaskExecutionContext;
 use djinn_db::{
     Database, UserRepository,
     repositories::readiness::{
-        CreateReadinessRun, MaterializeReadinessKickoff, ReadinessAreaResultCallback,
-        ReadinessCallbackOutcome, ReadinessIdentificationOutput, ReadinessIdentifiedArea,
-        ReadinessRepository, RetryReadinessAreaAttempt,
+        CreateReadinessAreaAttempt, CreateReadinessCompositionArea, CreateReadinessRun,
+        MaterializeReadinessKickoff, NewReadinessEvent, NewReadinessFinding,
+        ReadinessAreaResultCallback, ReadinessCallbackOutcome, ReadinessIdentificationOutput,
+        ReadinessIdentifiedArea, ReadinessRepository, RetryReadinessAreaAttempt,
     },
 };
 use sqlx::postgres::PgConnection;
@@ -23,6 +24,7 @@ const MIGRATION_VERSION: u64 = 155;
 const MIGRATION_FILE: &str = "155_readiness_persistence.sql";
 const FINDING_CONFIDENCE_MIGRATION_FILE: &str = "157_readiness_finding_confidence.sql";
 const RESULT_OUTPUTS_MIGRATION_FILE: &str = "159_readiness_result_outputs.sql";
+const CURRENT_ATTEMPT_MIGRATION_FILE: &str = "160_readiness_current_attempt.sql";
 const DESIGNATED_OPERATOR_ID: &str = "00000000-0000-7000-8000-000000000155";
 
 fn migrations_dir() -> PathBuf {
@@ -576,6 +578,36 @@ async fn aggregators_are_fenced_and_persist_one_terminal_score_set() {
     assert_eq!(persisted_status, "completed");
     let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM readiness_area_scores WHERE run_id=$1), (SELECT count(*) FROM readiness_project_scores WHERE run_id=$1), (SELECT count(*) FROM readiness_run_events WHERE run_id=$1 AND event_kind='readiness_aggregated')").bind(&kickoff.run.id).fetch_one(db.pool()).await.expect("one aggregation set");
     assert_eq!(counts, (2, 1, 1));
+    let terminal_detail = repo
+        .run_detail(&kickoff.run.id)
+        .await
+        .expect("terminal detail")
+        .expect("terminal run");
+    assert_eq!(terminal_detail.run.status, "completed");
+    assert_eq!(terminal_detail.area_scores.len(), 2);
+    assert!(
+        terminal_detail
+            .area_scores
+            .windows(2)
+            .all(|scores| scores[0].area_id <= scores[1].area_id)
+    );
+    assert!(terminal_detail.project_score.is_some());
+    assert_eq!(terminal_detail.suggestions.len(), 1);
+    assert_eq!(
+        terminal_detail
+            .events
+            .iter()
+            .filter(|event| event.event_kind == "readiness_aggregated")
+            .count(),
+        1
+    );
+    assert_eq!(
+        terminal_detail,
+        repo.run_detail(&kickoff.run.id)
+            .await
+            .expect("repeat terminal detail")
+            .expect("terminal run")
+    );
     let (missing_status, missing_score): (String, f64) = sqlx::query_as("SELECT f.status,s.score FROM readiness_guardrail_findings f JOIN readiness_area_scores s ON s.area_id=f.area_id WHERE f.run_id=$1 AND f.status='missing'").bind(&kickoff.run.id).fetch_one(db.pool()).await.expect("persisted missing finding");
     assert_eq!((missing_status.as_str(), missing_score), ("missing", 0.0));
     let suggestion: serde_json::Value = sqlx::query_scalar("SELECT suggestion FROM readiness_remediation_suggestions WHERE run_id=$1 AND dedupe_key='auth'").bind(&kickoff.run.id).fetch_one(db.pool()).await.expect("merged suggestion");
@@ -723,6 +755,294 @@ async fn area_callback_timeout_success_race_and_invalid_output_are_postgres_tran
     );
     let invalid_state: (String, i64, i64) = sqlx::query_as("SELECT a.status,(SELECT count(*) FROM readiness_guardrail_findings f WHERE f.attempt_id=a.id),(SELECT count(*) FROM readiness_area_result_outputs o WHERE o.attempt_id=a.id) FROM readiness_area_attempts a WHERE a.id=$1").bind(&invalid.attempt.id).fetch_one(db.pool()).await.expect("invalid state");
     assert_eq!(invalid_state, ("invalid".into(), 0, 0));
+}
+
+#[tokio::test]
+async fn run_detail_is_deterministic_and_excludes_historical_accepted_output() {
+    let db = Database::ephemeral().await.expect("postgres");
+    let project = "readiness-detail";
+    djinn_db::test_support::seed_project(&db, project, project).await;
+    let repo = ReadinessRepository::new(db.clone());
+    let run = repo
+        .create_run(CreateReadinessRun {
+            project_id: project.into(),
+            idempotency_key: "detail".into(),
+            repository_snapshot: "snapshot-detail".into(),
+            skill_name: "skill-detail".into(),
+            skill_version: "2.0.0".into(),
+        })
+        .await
+        .expect("run");
+    for (area, key) in [("detail-front", "frontend"), ("detail-back", "backend")] {
+        sqlx::query("INSERT INTO readiness_composition_areas (id,run_id,area_key,composition,path_scopes) VALUES ($1,$2,$3,'{}','[]')").bind(area).bind(&run.id).bind(key).execute(db.pool()).await.expect("area");
+    }
+    for (id, area, number) in [
+        ("old", "detail-front", 1),
+        ("current", "detail-front", 2),
+        ("back-current", "detail-back", 1),
+    ] {
+        sqlx::query("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,$4,$5)").bind(id).bind(&run.id).bind(area).bind(number).bind(format!("key-{id}")).execute(db.pool()).await.expect("attempt");
+    }
+    for (area, attempt) in [("detail-front", "current"), ("detail-back", "back-current")] {
+        sqlx::query("UPDATE readiness_composition_areas SET current_attempt_id=$1 WHERE id=$2")
+            .bind(attempt)
+            .bind(area)
+            .execute(db.pool())
+            .await
+            .expect("current");
+    }
+    for (id, attempt, key) in [
+        ("old-finding", "old", "old"),
+        ("current-finding", "current", "current"),
+    ] {
+        sqlx::query("INSERT INTO readiness_guardrail_findings (id,run_id,area_id,attempt_id,guardrail_key,status,severity,confidence,accepted,evidence) VALUES ($1,$2,'detail-front',$3,$4,'covered','high',0.9,true,'{}')").bind(id).bind(&run.id).bind(attempt).bind(key).execute(db.pool()).await.expect("finding");
+    }
+    for (attempt, output) in [
+        ("old", serde_json::json!({"warnings":["historical"]})),
+        (
+            "current",
+            serde_json::json!({"warnings":["current"],"errors":[{"message":"preserved"}],"unsupported":[{"reason":"kept"}]}),
+        ),
+    ] {
+        sqlx::query("INSERT INTO readiness_area_result_outputs (run_id,area_id,attempt_id,result) VALUES ($1,'detail-front',$2,$3)").bind(&run.id).bind(attempt).bind(output).execute(db.pool()).await.expect("output");
+    }
+    let first = repo
+        .run_detail(&run.id)
+        .await
+        .expect("detail")
+        .expect("exists");
+    let second = repo
+        .run_detail(&run.id)
+        .await
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(first, second);
+    assert_eq!(first.run.repository_snapshot, "snapshot-detail");
+    assert!(first.area_scores.is_empty());
+    assert!(first.project_score.is_none());
+    assert!(first.suggestions.is_empty());
+    assert!(first.events.is_empty());
+    assert_eq!(
+        first
+            .areas
+            .iter()
+            .map(|area| area.area.area_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["backend", "frontend"]
+    );
+    let front = first
+        .areas
+        .iter()
+        .find(|area| area.area.id == "detail-front")
+        .expect("front");
+    assert_eq!(
+        front
+            .attempts
+            .iter()
+            .map(|attempt| (attempt.attempt.id.as_str(), attempt.is_current))
+            .collect::<Vec<_>>(),
+        vec![("old", false), ("current", true)]
+    );
+    assert_eq!(
+        front
+            .accepted_findings
+            .iter()
+            .map(|finding| finding.guardrail_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current"]
+    );
+    assert_eq!(front.accepted_outputs.len(), 1);
+    assert_eq!(
+        front.accepted_outputs[0].result["errors"][0]["message"],
+        "preserved"
+    );
+}
+
+#[tokio::test]
+async fn run_detail_includes_ordered_terminal_aggregation_suggestions_and_events() {
+    let db = Database::ephemeral().await.expect("postgres");
+    let project = "readiness-terminal-detail";
+    djinn_db::test_support::seed_project(&db, project, project).await;
+    let repo = ReadinessRepository::new(db.clone());
+    let run = repo
+        .create_run(CreateReadinessRun {
+            project_id: project.into(),
+            idempotency_key: "terminal-detail".into(),
+            repository_snapshot: "snapshot-terminal".into(),
+            skill_name: "skill-terminal".into(),
+            skill_version: "2.0.0".into(),
+        })
+        .await
+        .expect("run");
+    for (area_id, area_key, attempt_id) in [
+        ("terminal-z", "zeta", "terminal-z-attempt"),
+        ("terminal-a", "alpha", "terminal-a-attempt"),
+    ] {
+        sqlx::query("INSERT INTO readiness_composition_areas (id,run_id,area_key,composition,path_scopes) VALUES ($1,$2,$3,'{}','[]')")
+            .bind(area_id).bind(&run.id).bind(area_key).execute(db.pool()).await.expect("area");
+        sqlx::query("INSERT INTO readiness_area_attempts (id,run_id,area_id,attempt_number,correlation_key) VALUES ($1,$2,$3,1,$4)")
+            .bind(attempt_id).bind(&run.id).bind(area_id).bind(format!("key-{area_id}")).execute(db.pool()).await.expect("attempt");
+        sqlx::query("UPDATE readiness_composition_areas SET current_attempt_id=$1 WHERE id=$2")
+            .bind(attempt_id)
+            .bind(area_id)
+            .execute(db.pool())
+            .await
+            .expect("current attempt");
+    }
+    for (area_id, score, status) in [
+        ("terminal-z", 0.5, "supported"),
+        ("terminal-a", 0.0, "unsupported"),
+    ] {
+        sqlx::query("INSERT INTO readiness_area_scores (run_id,area_id,score,applicable_weight,covered_weight,status) VALUES ($1,$2,$3,2,1,$4)")
+            .bind(&run.id).bind(area_id).bind(score).bind(status).execute(db.pool()).await.expect("area score");
+    }
+    for (area_id, attempt_id) in [
+        ("terminal-z", "terminal-z-attempt"),
+        ("terminal-a", "terminal-a-attempt"),
+    ] {
+        sqlx::query("UPDATE readiness_area_attempts SET status='succeeded',terminal_at='2026-01-01T00:00:00.000Z' WHERE id=$1")
+            .bind(attempt_id)
+            .execute(db.pool())
+            .await
+            .expect("terminal attempt");
+        sqlx::query("UPDATE readiness_composition_areas SET status='succeeded' WHERE id=$1")
+            .bind(area_id)
+            .execute(db.pool())
+            .await
+            .expect("terminal area");
+    }
+    sqlx::query(
+        "INSERT INTO readiness_project_scores (run_id,score,band) VALUES ($1,0.5,'emerging')",
+    )
+    .bind(&run.id)
+    .execute(db.pool())
+    .await
+    .expect("project score");
+    for (id, key) in [("suggestion-z", "z-key"), ("suggestion-a", "a-key")] {
+        sqlx::query("INSERT INTO readiness_remediation_suggestions (id,run_id,dedupe_key,suggestion) VALUES ($1,$2,$3,'{}')")
+            .bind(id).bind(&run.id).bind(key).execute(db.pool()).await.expect("canonical suggestion");
+    }
+    for id in ["event-z", "event-a"] {
+        sqlx::query("INSERT INTO readiness_run_events (id,run_id,event_kind,payload,created_at) VALUES ($1,$2,'lifecycle','{}','2026-01-01T00:00:00.000Z')")
+            .bind(id).bind(&run.id).execute(db.pool()).await.expect("event");
+    }
+    sqlx::query("UPDATE readiness_runs SET expected_area_count=2,status='completed',completed_at='2026-01-01T00:00:01.000Z' WHERE id=$1")
+        .bind(&run.id).execute(db.pool()).await.expect("terminal run");
+
+    let first = repo
+        .run_detail(&run.id)
+        .await
+        .expect("detail")
+        .expect("run");
+    let second = repo
+        .run_detail(&run.id)
+        .await
+        .expect("detail")
+        .expect("run");
+    assert_eq!(first, second);
+    assert_eq!(
+        first
+            .area_scores
+            .iter()
+            .map(|score| (score.area_id.as_str(), score.status.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("terminal-a", "unsupported"), ("terminal-z", "supported")]
+    );
+    assert_eq!(first.project_score.expect("project score").band, "emerging");
+    assert_eq!(
+        first
+            .suggestions
+            .iter()
+            .map(|suggestion| suggestion.dedupe_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a-key", "z-key"]
+    );
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-a", "event-z"]
+    );
+}
+
+#[tokio::test]
+async fn create_attempt_persists_current_identity_for_run_detail() {
+    let db = Database::ephemeral().await.expect("postgres");
+    let project = "readiness-detail-create-attempt";
+    djinn_db::test_support::seed_project(&db, project, project).await;
+    let repo = ReadinessRepository::new(db);
+    let run = repo
+        .create_run(CreateReadinessRun {
+            project_id: project.into(),
+            idempotency_key: "detail-create-attempt".into(),
+            repository_snapshot: "snapshot-detail".into(),
+            skill_name: "skill-detail".into(),
+            skill_version: "2.0.0".into(),
+        })
+        .await
+        .expect("run");
+    let area = repo
+        .create_area(CreateReadinessCompositionArea {
+            run_id: run.id.clone(),
+            area_key: "backend".into(),
+            composition: serde_json::json!({"languages": ["Rust"]}),
+            path_scopes: serde_json::json!(["server/**"]),
+        })
+        .await
+        .expect("area");
+    let attempt = repo
+        .create_attempt(CreateReadinessAreaAttempt {
+            run_id: run.id.clone(),
+            area_id: area.id.clone(),
+            attempt_number: 1,
+            correlation_key: "detail-create-attempt-key".into(),
+        })
+        .await
+        .expect("attempt");
+    repo.accept_result(
+        &attempt,
+        &[NewReadinessFinding {
+            guardrail_key: "auth".into(),
+            status: "covered".into(),
+            severity: "high".into(),
+            confidence: 0.9,
+            evidence: serde_json::json!({"files": ["server/src/auth.rs"]}),
+        }],
+        &[],
+        NewReadinessEvent {
+            event_kind: "detail_create_attempt_accepted".into(),
+            payload: serde_json::json!({}),
+        },
+    )
+    .await
+    .expect("accept result");
+
+    let detail = repo
+        .run_detail(&run.id)
+        .await
+        .expect("detail")
+        .expect("run exists");
+    assert_eq!(detail.areas.len(), 1);
+    assert_eq!(
+        detail.areas[0]
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.is_current)
+            .count(),
+        1
+    );
+    assert_eq!(detail.areas[0].attempts[0].attempt.id, attempt.id);
+    assert!(detail.areas[0].attempts[0].is_current);
+    assert_eq!(
+        detail.areas[0]
+            .accepted_findings
+            .iter()
+            .map(|finding| finding.guardrail_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["auth"]
+    );
 }
 
 #[derive(sqlx::FromRow)]
@@ -882,6 +1202,7 @@ async fn apply_readiness_migration(conn: &mut PgConnection) {
         MIGRATION_FILE,
         FINDING_CONFIDENCE_MIGRATION_FILE,
         RESULT_OUTPUTS_MIGRATION_FILE,
+        CURRENT_ATTEMPT_MIGRATION_FILE,
     ] {
         let path = migrations_dir().join(migration);
         conn.execute(
@@ -1230,15 +1551,19 @@ async fn active_latest_and_detail_indexes_have_expected_query_paths() {
         let selected: String = sqlx::query_scalar("SELECT id FROM readiness_runs WHERE project_id=$1 ORDER BY (status IN ('identifying','analyzing','aggregating')) DESC,created_at DESC LIMIT 1").bind("project-index").fetch_one(&mut conn).await.expect("active/latest query");
         assert_eq!(selected, "run-active", "active run wins over a terminal latest candidate");
         conn.execute("SET enable_seqscan = off").await.expect("force index plans");
-        for (sql, index) in [
-            ("EXPLAIN SELECT * FROM readiness_runs WHERE project_id='project-index' AND status IN ('identifying','analyzing','aggregating')", "readiness_runs_one_active_project_idx"),
-            ("EXPLAIN SELECT * FROM readiness_runs WHERE project_id='project-index' ORDER BY created_at DESC", "readiness_runs_project_latest_idx"),
-            ("EXPLAIN SELECT * FROM readiness_composition_areas WHERE run_id='run-active' ORDER BY area_key", "readiness_areas_run_detail_idx"),
-            ("EXPLAIN SELECT * FROM readiness_area_attempts WHERE area_id='area-index' ORDER BY attempt_number DESC", "readiness_attempts_area_idx"),
-            ("EXPLAIN SELECT * FROM readiness_run_events WHERE run_id='run-active' ORDER BY created_at,id", "readiness_events_run_detail_idx"),
+        for (sql, indexes) in [
+            ("EXPLAIN SELECT * FROM readiness_runs WHERE project_id='project-index' AND status IN ('identifying','analyzing','aggregating')", &["readiness_runs_one_active_project_idx"][..]),
+            ("EXPLAIN SELECT * FROM readiness_runs WHERE project_id='project-index' ORDER BY created_at DESC", &["readiness_runs_project_latest_idx"][..]),
+            ("EXPLAIN SELECT * FROM readiness_composition_areas WHERE run_id='run-active' ORDER BY area_key", &["readiness_areas_run_detail_idx", "readiness_areas_current_attempt_idx"][..]),
+            ("EXPLAIN SELECT * FROM readiness_area_attempts WHERE area_id='area-index' ORDER BY attempt_number DESC", &["readiness_attempts_area_idx"][..]),
+            ("EXPLAIN SELECT * FROM readiness_run_events WHERE run_id='run-active' ORDER BY created_at,id", &["readiness_events_run_detail_idx"][..]),
         ] {
             let plan: Vec<String> = sqlx::query_scalar(sql).fetch_all(&mut conn).await.expect("explain query path");
-            assert!(plan.join("\n").contains(index), "expected {index} in plan: {plan:?}");
+            let plan_text = plan.join("\n");
+            assert!(
+                indexes.iter().any(|index| plan_text.contains(index)),
+                "expected one of {indexes:?} in plan: {plan:?}"
+            );
         }
     }).await;
 }

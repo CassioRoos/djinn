@@ -656,6 +656,32 @@ expression: tool_schemas_worker()
     "concurrent_safe": false
   },
   {
+    "name": "set_file_mode",
+    "description": "Set or clear the executable bit on a file in the task worktree. Use this instead of `chmod` in the shell: shell commands run as a different uid than the process that wrote the file, so `chmod` there fails with \"Operation not permitted\". Applies to regular files only. Refuses files carrying setuid/setgid/sticky bits. After committing, verify with `git ls-tree HEAD -- <path>` (expect 100755 or 100644) — not `git ls-files -s`, which shows the index and can report a mode that the commit path has not recorded.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "path",
+        "executable"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute or worktree-relative file path"
+        },
+        "executable": {
+          "type": "boolean",
+          "description": "true to make the file executable (git 100755), false to clear the executable bit (git 100644)"
+        }
+      }
+    },
+    "readOnly": false,
+    "destructive": false,
+    "idempotent": true,
+    "openWorld": false,
+    "concurrent_safe": false
+  },
+  {
     "name": "memory_build_context",
     "description": "Build a curated memory context pack for a task or query by combining note retrieval and ranking. Relevant proposals are surfaced alongside notes so a planner/worker sees the motivating proposal.",
     "inputSchema": {
@@ -852,8 +878,158 @@ expression: tool_schemas_worker()
             "type": "string"
           },
           "description": "Any outstanding concerns or caveats for the reviewer"
+        },
+        "evidence_completion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "plan_id",
+            "terminal_results",
+            "findings"
+          ],
+          "properties": {
+            "schema_version": {
+              "type": "integer",
+              "const": 1
+            },
+            "plan_id": {
+              "type": "string"
+            },
+            "terminal_results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "check_id",
+                  "method",
+                  "terminal"
+                ],
+                "properties": {
+                  "check_id": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "code",
+                      "graph",
+                      "command"
+                    ]
+                  },
+                  "terminal": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "check_id",
+                  "summary",
+                  "anchor"
+                ],
+                "properties": {
+                  "check_id": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  },
+                  "anchor": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "path",
+                          "start_line",
+                          "end_line",
+                          "captured_commit_sha"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "code"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "start_line": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "end_line": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "captured_commit_sha": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "node_id",
+                          "graph_identity"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "graph"
+                          },
+                          "node_id": {
+                            "type": "string"
+                          },
+                          "graph_identity": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "invocation"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "command"
+                          },
+                          "invocation": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "invocation_id"
+                            ],
+                            "properties": {
+                              "invocation_id": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "readOnly": false,
     "destructive": false,

@@ -2031,7 +2031,13 @@ impl ProposalRepository {
     /// Return the latest human demand-round reviewer feedback for the proposal's
     /// current head revision.
     ///
-    /// Demand-round feedback is recorded on `refinement_start` lifecycle rows.
+    /// Demand-round feedback is recorded on a `refinement_demand_round`
+    /// lifecycle row, or (historically) on a `refinement_start` row. A demand
+    /// that resumes an existing run must NOT write `refinement_start`: that
+    /// event kind is also the current-run boundary used to scope debate-trail
+    /// reads (`latest_refinement_start_at`), so writing one would hide the
+    /// run's earlier rounds from the outcome processor.
+    ///
     /// Because those rows carry `seq = proposals.latest_revision_seq`, this
     /// helper deliberately filters to the current seq so feedback from a prior
     /// proposal revision is not reused by a later tribunal round.
@@ -2049,7 +2055,7 @@ impl ProposalRepository {
             r#"SELECT event_metadata::text FROM proposal_revisions
                WHERE proposal_id = $1
                  AND seq = $2
-                 AND event_kind = 'refinement_start'
+                 AND event_kind IN ('refinement_demand_round', 'refinement_start')
                  AND event_metadata IS NOT NULL
                ORDER BY created_at DESC, id DESC"#,
         )
@@ -2829,16 +2835,27 @@ impl ProposalRepository {
         spike_task_close_reason: Option<&str>,
     ) -> Result<TerminalLinkedEvidenceSpikeOutcome> {
         self.db.ensure_initialized().await?;
-
-        let Some(proposal) = self.get(proposal_id).await? else {
+        if !evidence_spike_task_is_terminal(spike_task_status) {
+            return Ok(TerminalLinkedEvidenceSpikeOutcome::NotTerminal);
+        }
+        // This lock serializes live close and recovery, and rechecks the current
+        // claim before either consumer can record a lifecycle revision.
+        let mut tx = self.db.pool().begin().await?;
+        let proposal = sqlx::query("SELECT linked_spike_task_id, needs_evidence_claim, latest_revision_seq FROM proposals WHERE id = $1 FOR UPDATE")
+            .bind(proposal_id).fetch_optional(&mut *tx).await?;
+        let Some(proposal) = proposal else {
+            tx.commit().await?;
             return Ok(TerminalLinkedEvidenceSpikeOutcome::NotLinked);
         };
-        if proposal.linked_spike_task_id.as_deref() != Some(spike_task_id) {
+        let linked: Option<String> = proposal.try_get("linked_spike_task_id")?;
+        if linked.as_deref() != Some(spike_task_id) {
+            tx.commit().await?;
             return Ok(TerminalLinkedEvidenceSpikeOutcome::NotLinked);
         }
-
+        let claim_raw: Option<String> = proposal.try_get("needs_evidence_claim")?;
+        let seq: i32 = proposal.try_get("latest_revision_seq")?;
         let (judge_task_id, round, against_revision_seq) =
-            match NeedsEvidenceClaim::parse_stored(proposal.needs_evidence_claim.as_deref()) {
+            match NeedsEvidenceClaim::parse_stored(claim_raw.as_deref()) {
                 Ok(Some(claim)) => (
                     claim.created_by_task_id,
                     claim.round,
@@ -2846,76 +2863,112 @@ impl ProposalRepository {
                 ),
                 Ok(None) | Err(_) => (String::new(), 0, 0),
             };
-
-        if let Some(existing) = self
-            .existing_evidence_terminal_lifecycle_event(proposal_id, spike_task_id)
-            .await?
-        {
-            return Ok(TerminalLinkedEvidenceSpikeOutcome::AlreadyRecorded {
-                event_kind: existing,
-            });
+        if let Some(event_kind) = sqlx::query_scalar::<_, String>(
+            "SELECT event_kind FROM proposal_revisions WHERE proposal_id = $1 AND event_kind IN ('refinement_evidence_received', 'refinement_evidence_failed') AND event_metadata->'metadata'->>'proposal_id' = $1 AND event_metadata->'metadata'->>'spike_task_id' = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
+            .bind(proposal_id).bind(spike_task_id).fetch_optional(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(TerminalLinkedEvidenceSpikeOutcome::AlreadyRecorded { event_kind });
         }
-
-        if !evidence_spike_task_is_terminal(spike_task_status) {
-            return Ok(TerminalLinkedEvidenceSpikeOutcome::NotTerminal);
-        }
-
-        if evidence_spike_task_completed_successfully(spike_task_status, spike_task_close_reason) {
-            if let Some(findings) = self
-                .current_evidence_findings_for_linked_spike(proposal_id, spike_task_id)
-                .await?
-            {
-                self.record_evidence_received_with_findings(&judge_task_id, &findings)
-                    .await?;
-                return Ok(TerminalLinkedEvidenceSpikeOutcome::EvidenceReceived);
-            }
-
-            let reason = "missing_valid_findings".to_owned();
-            self.record_evidence_failed(
+        let success =
+            evidence_spike_task_completed_successfully(spike_task_status, spike_task_close_reason);
+        let findings = if success {
+            self.current_committed_evidence_findings_in_tx(
+                &mut tx,
                 proposal_id,
                 spike_task_id,
-                &judge_task_id,
                 round,
                 against_revision_seq,
-                &reason,
             )
-            .await?;
-            return Ok(TerminalLinkedEvidenceSpikeOutcome::EvidenceFailed { reason });
-        }
-
-        let reason = evidence_spike_failure_reason(spike_task_status, spike_task_close_reason);
-        self.record_evidence_failed(
+            .await?
+        } else {
+            None
+        };
+        let (event_kind, metadata, outcome) = if let Some((entry_id, findings_metadata)) = findings
+        {
+            (
+                evidence_lifecycle_kind::EVIDENCE_RECEIVED,
+                EvidenceLifecycleMetadata::received_with_findings(
+                    proposal_id,
+                    spike_task_id,
+                    &judge_task_id,
+                    round,
+                    against_revision_seq,
+                    Some(&entry_id),
+                    Some(&findings_metadata),
+                )
+                .to_event_metadata(),
+                TerminalLinkedEvidenceSpikeOutcome::EvidenceReceived,
+            )
+        } else {
+            let reason = if success {
+                "missing_valid_findings".to_owned()
+            } else {
+                evidence_spike_failure_reason(spike_task_status, spike_task_close_reason)
+            };
+            (
+                evidence_lifecycle_kind::EVIDENCE_FAILED,
+                EvidenceLifecycleMetadata::failed(
+                    proposal_id,
+                    spike_task_id,
+                    &judge_task_id,
+                    round,
+                    against_revision_seq,
+                    &reason,
+                )
+                .to_event_metadata(),
+                TerminalLinkedEvidenceSpikeOutcome::EvidenceFailed { reason },
+            )
+        };
+        self.insert_lightweight_lifecycle_event_in_tx(
+            &mut tx,
             proposal_id,
-            spike_task_id,
-            &judge_task_id,
-            round,
-            against_revision_seq,
-            &reason,
+            seq,
+            event_kind,
+            Some(&metadata),
         )
         .await?;
-        Ok(TerminalLinkedEvidenceSpikeOutcome::EvidenceFailed { reason })
+        tx.commit().await?;
+        Ok(outcome)
     }
 
-    async fn existing_evidence_terminal_lifecycle_event(
+    /// A frozen-plan spike must have a committed V1 projection as well as its
+    /// exact compatibility row. Pre-plan linked spikes retain legacy behavior.
+    async fn current_committed_evidence_findings_in_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         proposal_id: &str,
         spike_task_id: &str,
-    ) -> Result<Option<String>> {
-        for revision in self.revisions(proposal_id).await?.iter().rev() {
-            if revision.event_kind != evidence_lifecycle_kind::EVIDENCE_RECEIVED
-                && revision.event_kind != evidence_lifecycle_kind::EVIDENCE_FAILED
-            {
-                continue;
-            }
-            if let Ok(Some(meta)) =
-                EvidenceLifecycleMetadata::parse_event_metadata(revision.event_metadata.as_deref())
-                && meta.proposal_id == proposal_id
-                && meta.spike_task_id == spike_task_id
-            {
-                return Ok(Some(revision.event_kind.clone()));
+        round: i32,
+        against_revision_seq: i32,
+    ) -> Result<Option<(String, String)>> {
+        let has_plan = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM evidence_plans WHERE spike_task_id = $1)",
+        )
+        .bind(spike_task_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_plan {
+            let committed_v1 = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM evidence_plans p JOIN evidence_finalized_projections f ON f.plan_id = p.id WHERE p.spike_task_id = $1 AND f.version = 1 AND f.payload->>'schema_version' = '1' AND f.payload->>'plan_id' = p.id AND jsonb_typeof(f.payload->'checks') = 'array' AND jsonb_typeof(f.payload->'findings') = 'array' AND jsonb_typeof(f.payload->'gaps') = 'array')")
+                .bind(spike_task_id).fetch_one(&mut **tx).await?;
+            if !committed_v1 {
+                return Ok(None);
             }
         }
-        Ok(None)
+        let row = sqlx::query("SELECT id, body_metadata::text AS body_metadata FROM proposal_debate_trail WHERE proposal_id = $1 AND kind = 'evidence_findings' AND source_task_id = $2 AND round = $3 AND against_revision_seq = $4 ORDER BY created_at DESC, updated_at DESC, id DESC LIMIT 1")
+            .bind(proposal_id).bind(spike_task_id).bind(round).bind(against_revision_seq).fetch_optional(&mut **tx).await?;
+        let Some(row) = row else { return Ok(None) };
+        let Some(metadata) = row.try_get::<Option<String>, _>("body_metadata")? else {
+            return Ok(None);
+        };
+        let valid = EvidenceFindings::parse_stored(Some(&metadata))
+            .ok()
+            .flatten()
+            .is_some_and(|findings| findings.validate().is_ok());
+        if !valid {
+            return Ok(None);
+        }
+        Ok(Some((row.try_get("id")?, metadata)))
     }
 
     /// Freeze or un-freeze a build. Frozen builds stay `building` but their
@@ -7184,6 +7237,217 @@ mod tests {
             residual_risks: vec!["fixture only".to_owned()],
             recommendation_for_advocate: "incorporate the finding".to_owned(),
         }
+    }
+
+    fn evidence_findings_debate_input<'a>(
+        proposal_id: &'a str,
+        source_task_id: &'a str,
+        findings: &'a serde_json::Value,
+    ) -> ProposalDebateTrailCreateInput<'a> {
+        ProposalDebateTrailCreateInput {
+            proposal_id,
+            kind: "evidence_findings",
+            body: "caller-owned transaction evidence findings",
+            blocking: false,
+            agent_role: "spike",
+            author_kind: "agent",
+            author_model: Some("test-spike"),
+            source_task_id: Some(source_task_id),
+            against_revision_seq: 1,
+            round: 1,
+            body_metadata: Some(findings),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_owned_debate_commit_and_rollback_have_expected_visibility() {
+        let db = test_db();
+        let (bus, captured) = capturing_bus();
+        let repo = ProposalRepository::new(db.clone(), bus);
+        let proposal = repo
+            .create(create_input("Caller-owned boundaries"))
+            .await
+            .unwrap();
+        captured.lock().unwrap().clear();
+
+        let committed_source_task_id = uuid::Uuid::now_v7().to_string();
+        let committed_findings =
+            serde_json::to_value(sample_evidence_findings("committed caller-owned finding"))
+                .unwrap();
+        let committed = {
+            let mut tx = db.pool().begin().await.unwrap();
+            let entry = repo
+                .add_debate_trail_entry_in_tx(
+                    &mut tx,
+                    evidence_findings_debate_input(
+                        &proposal.id,
+                        &committed_source_task_id,
+                        &committed_findings,
+                    ),
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            entry
+        };
+
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "the caller-owned primitive must not emit an event when it commits"
+        );
+
+        let fresh_reader = ProposalRepository::new(db.clone(), EventBus::noop());
+        let durable = fresh_reader
+            .get_debate_trail_entry(&committed.id)
+            .await
+            .unwrap()
+            .expect("committed caller-owned entry must be visible to a fresh reader");
+        assert_eq!(durable.id, committed.id);
+        assert_eq!(
+            durable.source_task_id.as_deref(),
+            Some(committed_source_task_id.as_str())
+        );
+
+        let rolled_back_source_task_id = uuid::Uuid::now_v7().to_string();
+        let rolled_back_findings =
+            serde_json::to_value(sample_evidence_findings("rolled-back caller-owned finding"))
+                .unwrap();
+        let rolled_back = {
+            let mut tx = db.pool().begin().await.unwrap();
+            let entry = repo
+                .add_debate_trail_entry_in_tx(
+                    &mut tx,
+                    evidence_findings_debate_input(
+                        &proposal.id,
+                        &rolled_back_source_task_id,
+                        &rolled_back_findings,
+                    ),
+                )
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            entry
+        };
+
+        assert!(
+            fresh_reader
+                .get_debate_trail_entry(&rolled_back.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "explicit rollback must leave no durable debate entry"
+        );
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "the caller-owned primitive must not emit an event when it rolls back"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_owned_debate_drop_discards_uncommitted_entry() {
+        let db = test_db();
+        let repo = ProposalRepository::new(db.clone(), EventBus::noop());
+        let proposal = repo
+            .create(create_input("Caller-owned drop"))
+            .await
+            .unwrap();
+        let source_task_id = uuid::Uuid::now_v7().to_string();
+        let findings =
+            serde_json::to_value(sample_evidence_findings("dropped caller-owned finding")).unwrap();
+
+        let dropped_entry_id = {
+            let mut tx = db.pool().begin().await.unwrap();
+            let entry = repo
+                .add_debate_trail_entry_in_tx(
+                    &mut tx,
+                    evidence_findings_debate_input(&proposal.id, &source_task_id, &findings),
+                )
+                .await
+                .unwrap();
+            entry.id
+        };
+
+        let fresh_reader = ProposalRepository::new(db.clone(), EventBus::noop());
+        assert!(
+            fresh_reader
+                .get_debate_trail_entry(&dropped_entry_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "dropping an uncommitted transaction must leave no durable debate entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_owned_debate_wrapper_returns_durable_entry_and_emits_created_event() {
+        let db = test_db();
+        let (bus, captured) = capturing_bus();
+        let repo = ProposalRepository::new(db.clone(), bus);
+        let proposal = repo
+            .create(create_input("Wrapper event boundary"))
+            .await
+            .unwrap();
+        captured.lock().unwrap().clear();
+
+        let source_task_id = uuid::Uuid::now_v7().to_string();
+        let findings =
+            serde_json::to_value(sample_evidence_findings("wrapper committed finding")).unwrap();
+        let returned = repo
+            .add_debate_trail_entry(evidence_findings_debate_input(
+                &proposal.id,
+                &source_task_id,
+                &findings,
+            ))
+            .await
+            .unwrap();
+
+        let fresh_reader = ProposalRepository::new(db.clone(), EventBus::noop());
+        let durable = fresh_reader
+            .get_debate_trail_entry(&returned.id)
+            .await
+            .unwrap()
+            .expect("wrapper return value must identify a committed entry");
+        assert_eq!(durable.id, returned.id);
+        assert_eq!(durable.body_metadata, returned.body_metadata);
+
+        let events = captured.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "the pre-registered listener sees one event"
+        );
+        assert_eq!(events[0].entity_type, "proposal_debate_trail");
+        assert_eq!(events[0].action, "created");
+        assert_eq!(events[0].payload["proposal_id"], proposal.id);
+        assert_eq!(events[0].payload["entry"]["id"], returned.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_owned_debate_wrapper_validation_failure_emits_no_created_event() {
+        let (bus, captured) = capturing_bus();
+        let repo = ProposalRepository::new(test_db(), bus);
+        let proposal = repo
+            .create(create_input("Wrapper failed event boundary"))
+            .await
+            .unwrap();
+        captured.lock().unwrap().clear();
+
+        let source_task_id = uuid::Uuid::now_v7().to_string();
+        let findings =
+            serde_json::to_value(sample_evidence_findings("invalid blocking finding")).unwrap();
+        let error = repo
+            .add_debate_trail_entry(ProposalDebateTrailCreateInput {
+                blocking: true,
+                ..evidence_findings_debate_input(&proposal.id, &source_task_id, &findings)
+            })
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error}").contains("blocking = false"));
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "a failed wrapper insertion must not emit a created event"
+        );
     }
 
     fn sample_needs_evidence_claim(round: i32, against_revision_seq: i32) -> NeedsEvidenceClaim {

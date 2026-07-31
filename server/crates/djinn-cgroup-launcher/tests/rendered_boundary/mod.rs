@@ -86,6 +86,13 @@ impl RenderedContext {
             .unwrap_or_else(|| panic!("rendered security context is missing `{key}`"))
     }
 
+    /// Whether the rendered contract names a key. This makes removal of the
+    /// old bootstrap-capability contract explicit rather than treating a missing
+    /// fixture value as an accidental parse failure.
+    pub fn contains(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
     pub fn u32(&self, key: &str) -> u32 {
         self.get(key)
             .parse()
@@ -409,7 +416,12 @@ fn worker_main(
         unsafe { libc::_exit(11) };
     }
     // A real prctl on a real process: from here the worker is non-dumpable.
-    if prepare_worker_readiness(&mut NativeWorkerDumpability).is_err() {
+    if prepare_worker_readiness(
+        &mut NativeWorkerDumpability,
+        djinn_cgroup_launcher::LauncherAuthorityProtocol::LeafV1,
+    )
+    .is_err()
+    {
         say!("fail:non-dumpable readiness");
         unsafe { libc::_exit(12) };
     }
@@ -423,7 +435,12 @@ fn worker_main(
             unsafe { libc::_exit(14) };
         }
     };
-    match prepare_worker_readiness(&mut NativeWorkerDumpability).map(|r| client.ready(r)) {
+    match prepare_worker_readiness(
+        &mut NativeWorkerDumpability,
+        djinn_cgroup_launcher::LauncherAuthorityProtocol::LeafV1,
+    )
+    .map(|r| client.ready(r))
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) | Err(error) => {
             say!("fail:worker readiness: {error}");
